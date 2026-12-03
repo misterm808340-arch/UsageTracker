@@ -206,7 +206,13 @@ fun UsageTrackerNavHost(factory: AppViewModelFactory) {
                     onSetBlockNotifications = vm::setBlockNotifications,
                     onSetLimit = { p, l, n, e -> vm.setLimit(p, l, n, e) },
                     onRemoveLimit = vm::removeLimit,
-                    onListInstalled = { vm.listInstalledForPicker(false) },
+                    // v1.3.2-fix: include system apps in the blocker picker (was passing
+                    // false which silently filtered out Settings, Camera, Phone, etc.
+                    // — the user reported "apps are not showing in the blocker"). The
+                    // previous v1.2.4 behavior was to show all apps because the
+                    // refreshInstalledApps parameter was hardcoded to true. Restoring
+                    // that behavior so users can block any installed app.
+                    onListInstalled = { vm.listInstalledForPicker(true) },
                     onResume = vm::refreshPermissions,
                 )
             }

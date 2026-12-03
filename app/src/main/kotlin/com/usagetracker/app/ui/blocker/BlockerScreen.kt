@@ -52,6 +52,7 @@ import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.unit.dp
 import com.usagetracker.app.data.datasource.AppIconCache
 import com.usagetracker.app.data.local.entity.AppInfoEntity
@@ -514,7 +515,7 @@ private fun AppPickerDialog(
     listInstalled: suspend () -> List<AppInfoEntity>,
 ) {
     val scope = rememberCoroutineScope()
-    var apps by remember { mutableStateOf<List<AppInfoEntity>>(emptyList()) }
+    var apps by remember { mutableStateOf<List<AppInfoEntity>?>(null) }  // null = loading, empty = no apps
     var query by remember { mutableStateOf("") }
     var selected by remember { mutableStateOf<AppInfoEntity?>(null) }
     var minutes by remember { mutableStateOf("25") }
@@ -545,17 +546,45 @@ private fun AppPickerDialog(
                 )
                 Spacer(Modifier.height(8.dp))
                 Box(modifier = Modifier.height(280.dp)) {
-                    val filtered = apps.filter {
-                        it.label.contains(query, ignoreCase = true) ||
-                            it.packageName.contains(query, ignoreCase = true)
-                    }
-                    LazyColumn {
-                        items(filtered, key = { it.packageName }) { a ->
-                            AppPickerRow(
-                                app = a,
-                                selected = selected?.packageName == a.packageName,
-                                onSelect = { selected = a },
-                            )
+                    when (val a = apps) {
+                        null -> {
+                            // Loading state — apps are being fetched from PackageManager.
+                            Box(modifier = Modifier.fillMaxSize(),
+                                contentAlignment = Alignment.Center) {
+                                Text("Loading apps…",
+                                    style = MaterialTheme.typography.bodyMedium,
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant)
+                            }
+                        }
+                        else -> {
+                            val filtered = a.filter {
+                                it.label.contains(query, ignoreCase = true) ||
+                                    it.packageName.contains(query, ignoreCase = true)
+                            }
+                            if (filtered.isEmpty()) {
+                                // Empty state — either no installed apps at all, or
+                                // the search query matched nothing.
+                                Box(modifier = Modifier.fillMaxSize(),
+                                    contentAlignment = Alignment.Center) {
+                                    Text(
+                                        if (a.isEmpty()) "No installed apps found."
+                                        else "No apps match \"$query\".",
+                                        style = MaterialTheme.typography.bodyMedium,
+                                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                        textAlign = TextAlign.Center,
+                                    )
+                                }
+                            } else {
+                                LazyColumn {
+                                    items(filtered, key = { it.packageName }) { app ->
+                                        AppPickerRow(
+                                            app = app,
+                                            selected = selected?.packageName == app.packageName,
+                                            onSelect = { selected = app },
+                                        )
+                                    }
+                                }
+                            }
                         }
                     }
                 }
@@ -578,7 +607,7 @@ private fun LimitEditDialog(
     onConfirm: (String, String, Int) -> Unit,
     listInstalled: suspend () -> List<AppInfoEntity>,
 ) {
-    var apps by remember { mutableStateOf<List<AppInfoEntity>>(emptyList()) }
+    var apps by remember { mutableStateOf<List<AppInfoEntity>?>(null) }  // null = loading, empty = no apps
     var query by remember { mutableStateOf("") }
     var selected by remember { mutableStateOf<AppInfoEntity?>(null) }
     var limit by remember { mutableStateOf("10") }
@@ -607,17 +636,42 @@ private fun LimitEditDialog(
                 )
                 Spacer(Modifier.height(8.dp))
                 Box(modifier = Modifier.height(280.dp)) {
-                    val filtered = apps.filter {
-                        it.label.contains(query, ignoreCase = true) ||
-                            it.packageName.contains(query, ignoreCase = true)
-                    }
-                    LazyColumn {
-                        items(filtered, key = { it.packageName }) { a ->
-                            AppPickerRow(
-                                app = a,
-                                selected = selected?.packageName == a.packageName,
-                                onSelect = { selected = a },
-                            )
+                    when (val a = apps) {
+                        null -> {
+                            Box(modifier = Modifier.fillMaxSize(),
+                                contentAlignment = Alignment.Center) {
+                                Text("Loading apps…",
+                                    style = MaterialTheme.typography.bodyMedium,
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant)
+                            }
+                        }
+                        else -> {
+                            val filtered = a.filter {
+                                it.label.contains(query, ignoreCase = true) ||
+                                    it.packageName.contains(query, ignoreCase = true)
+                            }
+                            if (filtered.isEmpty()) {
+                                Box(modifier = Modifier.fillMaxSize(),
+                                    contentAlignment = Alignment.Center) {
+                                    Text(
+                                        if (a.isEmpty()) "No installed apps found."
+                                        else "No apps match \"$query\".",
+                                        style = MaterialTheme.typography.bodyMedium,
+                                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                        textAlign = TextAlign.Center,
+                                    )
+                                }
+                            } else {
+                                LazyColumn {
+                                    items(filtered, key = { it.packageName }) { app ->
+                                        AppPickerRow(
+                                            app = app,
+                                            selected = selected?.packageName == app.packageName,
+                                            onSelect = { selected = app },
+                                        )
+                                    }
+                                }
+                            }
                         }
                     }
                 }
