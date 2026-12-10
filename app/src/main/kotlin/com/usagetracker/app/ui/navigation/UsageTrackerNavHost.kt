@@ -214,6 +214,7 @@ fun UsageTrackerNavHost(factory: AppViewModelFactory) {
                     // that behavior so users can block any installed app.
                     onListInstalled = { vm.listInstalledForPicker(true) },
                     onResume = vm::refreshPermissions,
+                    onSetStrictMode = vm::setStrictMode,
                 )
             }
             composable(Routes.HISTORY) {

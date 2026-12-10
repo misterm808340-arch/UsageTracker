@@ -1,9 +1,11 @@
 package com.usagetracker.app.ui.blocker
 
+import android.widget.Toast
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
+import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
@@ -24,6 +26,7 @@ import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.outlined.Add
 import androidx.compose.material.icons.outlined.Close
+import androidx.compose.material.icons.outlined.Lock
 import androidx.compose.material.icons.outlined.Schedule
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
@@ -51,9 +54,11 @@ import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.unit.dp
+import com.usagetracker.app.R
 import com.usagetracker.app.data.datasource.AppIconCache
 import com.usagetracker.app.data.local.entity.AppInfoEntity
 import com.usagetracker.app.data.local.entity.BlockedAppEntity
@@ -64,8 +69,10 @@ import com.usagetracker.app.ui.theme.Danger
 import com.usagetracker.app.ui.theme.Success
 import com.usagetracker.app.util.TimeFormat
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
+import java.util.Locale
 import java.util.concurrent.TimeUnit
 
 @Composable
@@ -78,11 +85,41 @@ fun BlockerScreen(
     onRemoveLimit: (String) -> Unit,
     onListInstalled: suspend () -> List<AppInfoEntity>,
     onResume: () -> Unit = {},
+    onSetStrictMode: (Boolean) -> Unit = {},
 ) {
     val ctx = LocalContext.current
     val scope = rememberCoroutineScope()
     var pickerOpen by remember { mutableStateOf(false) }
     var limitPickerOpen by remember { mutableStateOf(false) }
+
+    // v1.4.0 STRICT MODE UI state
+    var strictConfirmOpen by remember { mutableStateOf(false) }   // enable-strict dialog
+    var pendingPick by remember { mutableStateOf<Triple<String, String, Int>?>(null) } // pre-start confirm
+    var wasStrictActive by remember { mutableStateOf(false) }
+
+    // v1.4.0: 1-second tick so countdown timers and expiry filtering stay live
+    // even if no DB emission arrives (e.g. service not running).
+    var nowMs by remember { mutableStateOf(System.currentTimeMillis()) }
+    LaunchedEffect(Unit) {
+        while (true) {
+            delay(1_000L)
+            nowMs = System.currentTimeMillis()
+        }
+    }
+
+    // v1.4.0: session-completed toast — fires exactly once on the
+    // strict-active -> inactive transition (expiry, not manual unblock).
+    LaunchedEffect(state.strictSessionActive) {
+        if (wasStrictActive && !state.strictSessionActive) {
+            Toast.makeText(
+                ctx,
+                ctx.getString(R.string.strict_completed_title) + " " +
+                    ctx.getString(R.string.strict_completed_body),
+                Toast.LENGTH_LONG,
+            ).show()
+        }
+        wasStrictActive = state.strictSessionActive
+    }
 
     // v1.3.0-fix: lifecycle-safe runtime permission launcher for POST_NOTIFICATIONS.
     // Registered at the composable scope so it survives recomposition and config
@@ -190,12 +227,57 @@ fun BlockerScreen(
         )
         Spacer(Modifier.height(8.dp))
 
-        if (state.blocked.isNotEmpty()) {
-            state.blocked.forEach { b ->
-                BlockedAppRow(b = b, onUnblock = { onUnblock(b.packageName) })
+        // v1.4.0 STRICT MODE: live session banner. Shown INSTEAD of normal
+        // unblock controls while a strict session runs. Countdown is computed
+        // from the persisted absolute expiry (expiryTimestamp - now), so it
+        // survives navigation, process recreation, and device restart.
+        if (state.strictSessionActive) {
+            StrictActiveCard(
+                state = state,
+                nowMs = nowMs,
+            )
+            Spacer(Modifier.height(8.dp))
+        }
+
+        // v1.4.0 STRICT MODE toggle. The Switch is disabled while a strict
+        // session is running — the user cannot weaken the lock mid-session.
+        StrictModeCard(
+            enabled = state.strictModeEnabled,
+            sessionActive = state.strictSessionActive,
+            onToggle = { want ->
+                if (want) {
+                    strictConfirmOpen = true   // confirmation dialog before enabling
+                } else {
+                    onSetStrictMode(false)     // VM refuses if a session is active
+                }
+            },
+        )
+        Spacer(Modifier.height(8.dp))
+
+        val activeStrictRows = state.blocked.filter { it.focusMode && it.expiresAtMs > nowMs }
+        if (activeStrictRows.isNotEmpty()) {
+            activeStrictRows.forEach { b ->
+                BlockedAppRow(
+                    b = b,
+                    strict = true,
+                    onUnblock = {},
+                )
                 Spacer(Modifier.height(4.dp))
             }
-        } else {
+        }
+        val normalRows = state.blocked.filter { !(it.focusMode && it.expiresAtMs > nowMs) }
+            .filter { it.expiresAtMs > nowMs }
+        if (normalRows.isNotEmpty()) {
+            normalRows.forEach { b ->
+                BlockedAppRow(
+                    b = b,
+                    strict = false,
+                    onUnblock = { onUnblock(b.packageName) },
+                )
+                Spacer(Modifier.height(4.dp))
+            }
+        }
+        if (state.blocked.none { it.expiresAtMs > nowMs }) {
             Surface(
                 modifier = Modifier.fillMaxWidth(),
                 shape = MaterialTheme.shapes.medium,
@@ -211,9 +293,12 @@ fun BlockerScreen(
         }
 
         Spacer(Modifier.height(8.dp))
+        // v1.4.0: during an active strict session these are disabled — the
+        // repository would refuse the block anyway (no conflicting sessions).
         Button(
             onClick = { pickerOpen = true },
             modifier = Modifier.fillMaxWidth(),
+            enabled = !state.strictSessionActive,
             colors = ButtonDefaults.buttonColors(
                 containerColor = MaterialTheme.colorScheme.primary,
                 contentColor = MaterialTheme.colorScheme.onPrimary,
@@ -250,6 +335,7 @@ fun BlockerScreen(
         OutlinedButton(
             onClick = { limitPickerOpen = true },
             modifier = Modifier.fillMaxWidth(),
+            enabled = !state.strictSessionActive,
         ) {
             Icon(Icons.Outlined.Schedule, contentDescription = null)
             Spacer(Modifier.size(6.dp))
@@ -263,8 +349,16 @@ fun BlockerScreen(
         AppPickerDialog(
             onDismiss = { pickerOpen = false },
             onPick = { pkg, label, minutes ->
-                onBlockApp(pkg, label, minutes)
                 pickerOpen = false
+                // v1.4.0 STRICT MODE: when strict is on, show a final
+                // confirmation with the app, duration, end time and strict
+                // status before creating the immutable session. Normal mode
+                // keeps the original one-tap flow.
+                if (state.strictModeEnabled) {
+                    pendingPick = Triple(pkg, label, minutes)
+                } else {
+                    onBlockApp(pkg, label, minutes)
+                }
             },
             listInstalled = onListInstalled,
         )
@@ -278,6 +372,294 @@ fun BlockerScreen(
             },
             listInstalled = onListInstalled,
         )
+    }
+
+    // v1.4.0: "Enable Strict Mode?" confirmation dialog.
+    if (strictConfirmOpen) {
+        AlertDialog(
+            onDismissRequest = { strictConfirmOpen = false },
+            title = { Text(stringResource(R.string.strict_enable_dialog_title)) },
+            text = {
+                Column {
+                    Row(verticalAlignment = Alignment.CenterVertically) {
+                        Icon(
+                            Icons.Outlined.Lock,
+                            contentDescription = null,
+                            tint = MaterialTheme.colorScheme.primary,
+                            modifier = Modifier.size(28.dp),
+                        )
+                        Spacer(Modifier.size(10.dp))
+                        Text(
+                            stringResource(R.string.strict_mode_title),
+                            style = MaterialTheme.typography.titleMedium,
+                            color = MaterialTheme.colorScheme.onSurface,
+                            fontWeight = FontWeight.SemiBold,
+                        )
+                    }
+                    Spacer(Modifier.height(10.dp))
+                    Text(
+                        stringResource(R.string.strict_enable_dialog_text),
+                        style = MaterialTheme.typography.bodyMedium,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    )
+                }
+            },
+            confirmButton = {
+                TextButton(onClick = {
+                    onSetStrictMode(true)
+                    strictConfirmOpen = false
+                }) { Text(stringResource(R.string.strict_enable_confirm)) }
+            },
+            dismissButton = {
+                TextButton(onClick = { strictConfirmOpen = false }) {
+                    Text(stringResource(R.string.strict_cancel))
+                }
+            },
+        )
+    }
+
+    // v1.4.0: pre-start confirmation — summary of app, duration, end time and
+    // Strict Mode status, per the activation flow spec.
+    pendingPick?.let { pick ->
+        val (pkg, label, minutes) = pick
+        val endMs = nowMs + TimeUnit.MINUTES.toMillis(minutes.toLong())
+        val endClock = java.text.SimpleDateFormat("h:mm a", Locale.getDefault())
+            .format(java.util.Date(endMs))
+        AlertDialog(
+            onDismissRequest = { pendingPick = null },
+            title = { Text(stringResource(R.string.strict_start_confirm_title)) },
+            text = {
+                Column {
+                    Text(
+                        stringResource(R.string.strict_start_confirm_body, label,
+                            "" + minutes + (if (minutes == 1) " minute" else " minutes"), endClock),
+                        style = MaterialTheme.typography.bodyMedium,
+                        color = MaterialTheme.colorScheme.onSurface,
+                    )
+                    Spacer(Modifier.height(12.dp))
+                    Row(verticalAlignment = Alignment.CenterVertically) {
+                        Icon(
+                            Icons.Outlined.Lock,
+                            contentDescription = null,
+                            tint = MaterialTheme.colorScheme.primary,
+                            modifier = Modifier.size(18.dp),
+                        )
+                        Spacer(Modifier.size(8.dp))
+                        Text(
+                            stringResource(R.string.strict_active_badge),
+                            style = MaterialTheme.typography.labelMedium,
+                            color = MaterialTheme.colorScheme.primary,
+                            fontWeight = FontWeight.SemiBold,
+                        )
+                    }
+                }
+            },
+            confirmButton = {
+                Button(onClick = {
+                    onBlockApp(pkg, label, minutes)
+                    pendingPick = null
+                }) {
+                    Text(stringResource(R.string.strict_start_confirm_cta))
+                }
+            },
+            dismissButton = {
+                TextButton(onClick = { pendingPick = null }) {
+                    Text(stringResource(R.string.strict_cancel))
+                }
+            },
+        )
+    }
+}
+
+/**
+ * v1.4.0 STRICT MODE configuration card. Lives inside the App Blocking
+ * section. Lock icon + title + subtitle + ON/OFF switch, matching the
+ * existing cream/gold design language. The switch is disabled while a strict
+ * session is running — the lock cannot be weakened mid-session.
+ */
+@Composable
+private fun StrictModeCard(
+    enabled: Boolean,
+    sessionActive: Boolean,
+    onToggle: (Boolean) -> Unit,
+) {
+    Surface(
+        modifier = Modifier
+            .fillMaxWidth()
+            .then(
+                if (enabled) Modifier.border(
+                    1.dp,
+                    MaterialTheme.colorScheme.primary.copy(alpha = 0.5f),
+                    MaterialTheme.shapes.medium,
+                ) else Modifier
+            ),
+        shape = MaterialTheme.shapes.medium,
+        color = if (enabled) MaterialTheme.colorScheme.primaryContainer
+                else MaterialTheme.colorScheme.surface,
+    ) {
+        Row(
+            modifier = Modifier.padding(12.dp),
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
+            Icon(
+                Icons.Outlined.Lock,
+                contentDescription = null,
+                tint = if (enabled) MaterialTheme.colorScheme.primary
+                       else MaterialTheme.colorScheme.onSurfaceVariant,
+                modifier = Modifier.size(24.dp),
+            )
+            Spacer(Modifier.size(12.dp))
+            Column(modifier = Modifier.weight(1f)) {
+                Text(
+                    stringResource(R.string.strict_mode_title),
+                    style = MaterialTheme.typography.bodyLarge,
+                    color = if (enabled) MaterialTheme.colorScheme.onPrimaryContainer
+                            else MaterialTheme.colorScheme.onSurface,
+                    fontWeight = FontWeight.Medium,
+                )
+                Text(
+                    stringResource(R.string.strict_mode_subtitle),
+                    style = MaterialTheme.typography.bodySmall,
+                    color = if (enabled) MaterialTheme.colorScheme.onPrimaryContainer.copy(alpha = 0.7f)
+                            else MaterialTheme.colorScheme.onSurfaceVariant,
+                )
+                if (sessionActive) {
+                    Spacer(Modifier.height(4.dp))
+                    Text(
+                        stringResource(R.string.strict_active_badge),
+                        style = MaterialTheme.typography.labelMedium,
+                        color = MaterialTheme.colorScheme.primary,
+                        fontWeight = FontWeight.SemiBold,
+                    )
+                }
+            }
+            Switch(
+                checked = enabled,
+                onCheckedChange = onToggle,
+                enabled = !sessionActive,
+            )
+        }
+    }
+}
+
+/**
+ * v1.4.0 STRICT MODE active-session card. Shows the live countdown computed
+ * from the persisted absolute expiry timestamp, the locked apps, and the
+ * session start/end clock times. No unblock or stop control exists here.
+ */
+@Composable
+private fun StrictActiveCard(
+    state: BlockerUiState,
+    nowMs: Long,
+) {
+    val endMs = state.strictSessionEndMs ?: return
+    val startMs = state.strictSessionStartMs
+    val remainingMs = (endMs - nowMs).coerceAtLeast(0L)
+
+    val totalSec = remainingMs / 1000L
+    val h = totalSec / 3600L
+    val m = (totalSec % 3600L) / 60L
+    val s = totalSec % 60L
+    val countdown = if (h > 0) String.format(Locale.US, "%02d:%02d:%02d", h, m, s)
+                    else String.format(Locale.US, "%02d:%02d", m, s)
+
+    val endClock = java.text.SimpleDateFormat("h:mm a", Locale.getDefault())
+        .format(java.util.Date(endMs))
+    val startClock = startMs?.let {
+        java.text.SimpleDateFormat("h:mm a", Locale.getDefault()).format(java.util.Date(it))
+    }
+
+    val strictApps = state.blocked.filter { it.focusMode && it.expiresAtMs > nowMs }
+
+    Surface(
+        modifier = Modifier
+            .fillMaxWidth()
+            .border(
+                1.dp,
+                MaterialTheme.colorScheme.primary.copy(alpha = 0.6f),
+                MaterialTheme.shapes.large,
+            ),
+        shape = MaterialTheme.shapes.large,
+        color = MaterialTheme.colorScheme.primaryContainer,
+    ) {
+        Column(modifier = Modifier.padding(20.dp)) {
+            // Badge
+            Row(verticalAlignment = Alignment.CenterVertically) {
+                Icon(
+                    Icons.Outlined.Lock,
+                    contentDescription = null,
+                    tint = MaterialTheme.colorScheme.primary,
+                    modifier = Modifier.size(20.dp),
+                )
+                Spacer(Modifier.size(8.dp))
+                Text(
+                    stringResource(R.string.strict_active_badge),
+                    style = MaterialTheme.typography.labelLarge,
+                    color = MaterialTheme.colorScheme.primary,
+                    fontWeight = FontWeight.Bold,
+                )
+            }
+            Spacer(Modifier.height(10.dp))
+
+            // Countdown
+            Text(
+                text = stringResource(R.string.strict_remaining_format, countdown),
+                style = MaterialTheme.typography.displayMedium,
+                color = MaterialTheme.colorScheme.onPrimaryContainer,
+                fontWeight = FontWeight.Bold,
+            )
+            Spacer(Modifier.height(4.dp))
+            Text(
+                text = stringResource(R.string.strict_active_apps_locked),
+                style = MaterialTheme.typography.bodyLarge,
+                color = MaterialTheme.colorScheme.onPrimaryContainer,
+            )
+            Spacer(Modifier.height(2.dp))
+            Text(
+                text = stringResource(R.string.strict_active_hint),
+                style = MaterialTheme.typography.bodySmall,
+                color = MaterialTheme.colorScheme.onPrimaryContainer.copy(alpha = 0.7f),
+            )
+            Spacer(Modifier.height(10.dp))
+
+            // Session start / end clocks
+            if (startClock != null) {
+                Text(
+                    text = stringResource(R.string.strict_session_started, startClock),
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onPrimaryContainer.copy(alpha = 0.7f),
+                )
+            }
+            Text(
+                text = stringResource(R.string.strict_session_ends, endClock),
+                style = MaterialTheme.typography.bodySmall,
+                color = MaterialTheme.colorScheme.onPrimaryContainer.copy(alpha = 0.7f),
+            )
+
+            // Locked apps list
+            if (strictApps.isNotEmpty()) {
+                Spacer(Modifier.height(10.dp))
+                strictApps.forEach { app ->
+                    Row(
+                        modifier = Modifier.padding(vertical = 2.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                    ) {
+                        Icon(
+                            Icons.Outlined.Lock,
+                            contentDescription = null,
+                            tint = MaterialTheme.colorScheme.primary,
+                            modifier = Modifier.size(14.dp),
+                        )
+                        Spacer(Modifier.size(8.dp))
+                        Text(
+                            app.label,
+                            style = MaterialTheme.typography.bodyMedium,
+                            color = MaterialTheme.colorScheme.onPrimaryContainer,
+                        )
+                    }
+                }
+            }
+        }
     }
 }
 
@@ -395,14 +777,25 @@ private fun NotificationPermissionCard(
 }
 
 @Composable
-private fun BlockedAppRow(b: BlockedAppEntity, onUnblock: () -> Unit) {
+private fun BlockedAppRow(b: BlockedAppEntity, onUnblock: () -> Unit, strict: Boolean = false) {
     val ctx = LocalContext.current
+    val now = System.currentTimeMillis()
+    val isStrictActive = strict && b.focusMode && b.expiresAtMs > now
     // v1.2.2-fix: async icon load (was blocking PackageManager call in composition).
     val bmp by produceState<android.graphics.Bitmap?>(initialValue = null, b.packageName) {
         value = withContext(Dispatchers.IO) { AppIconCache.get(ctx).getBitmap(b.packageName) }
     }
     Surface(
-        modifier = Modifier.fillMaxWidth(),
+        modifier = Modifier
+            .fillMaxWidth()
+            // v1.4.0: subtle gold border marks strict rows visually.
+            .then(
+                if (isStrictActive) Modifier.border(
+                    1.dp,
+                    MaterialTheme.colorScheme.primary.copy(alpha = 0.5f),
+                    MaterialTheme.shapes.medium,
+                ) else Modifier
+            ),
         shape = MaterialTheme.shapes.medium,
         color = MaterialTheme.colorScheme.surface,
     ) {
@@ -428,8 +821,19 @@ private fun BlockedAppRow(b: BlockedAppEntity, onUnblock: () -> Unit) {
                     style = MaterialTheme.typography.bodySmall,
                     color = MaterialTheme.colorScheme.onSurfaceVariant)
             }
-            TextButton(onClick = onUnblock) {
-                Text("Unblock")
+            if (isStrictActive) {
+                // v1.4.0 STRICT MODE: no Unblock control during an active
+                // strict session — a lock icon communicates the state instead.
+                Icon(
+                    Icons.Outlined.Lock,
+                    contentDescription = "Locked by Strict Mode",
+                    tint = MaterialTheme.colorScheme.primary,
+                    modifier = Modifier.padding(end = 8.dp).size(20.dp),
+                )
+            } else {
+                TextButton(onClick = onUnblock) {
+                    Text("Unblock")
+                }
             }
         }
     }

@@ -102,6 +102,30 @@
     <string name="blocker_overlay_text">This app is blocked. Stay focused.</string>
     <string name="blocker_overlay_close">Close</string>
 
+    <!-- v1.4.0 Strict Mode -->
+    <string name="strict_mode_title">Strict Mode</string>
+    <string name="strict_mode_subtitle">Prevent yourself from unblocking apps until your focus session ends.</string>
+    <string name="strict_enable_dialog_title">Enable Strict Mode?</string>
+    <string name="strict_enable_dialog_text">Once your blocking session starts, you cannot unblock selected apps, stop the timer, or change its duration until the session ends.</string>
+    <string name="strict_enable_confirm">Enable Strict Mode</string>
+    <string name="strict_cancel">Cancel</string>
+    <string name="strict_active_badge">STRICT MODE ACTIVE</string>
+    <string name="strict_active_apps_locked">Your selected apps are locked.</string>
+    <string name="strict_active_hint">Stay focused. Your apps will be available when the timer ends.</string>
+    <string name="strict_session_started">Session started: %1$s</string>
+    <string name="strict_session_ends">Ends at %1$s</string>
+    <string name="strict_remaining_format">%1$s remaining</string>
+    <string name="strict_start_confirm_title">Start blocking?</string>
+    <string name="strict_start_confirm_body">%1$s will be blocked for %2$s (until %3$s).\n\nStrict Mode is active — you will not be able to unblock it until the session ends.</string>
+    <string name="strict_start_confirm_cta">Start Blocking</string>
+    <string name="strict_completed_title">Focus session completed!</string>
+    <string name="strict_completed_body">Your apps are now available.</string>
+    <string name="strict_locked_toast">Strict Mode is active — apps cannot be unblocked until the session ends.</string>
+    <string name="strict_notif_title">Strict Mode Active</string>
+    <string name="strict_notif_text">Your selected apps are locked. Ends at %1$s</string>
+    <string name="strict_overlay_subtitle">Strict Mode is active. Stay focused.</string>
+    <string name="strict_overlay_remaining">%1$s remaining · Ends at %2$s</string>
+
     <!-- Common -->
     <string name="no_data">No usage data yet</string>
     <string name="loading">Loading…</string>

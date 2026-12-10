@@ -24,6 +24,7 @@ class SettingsDataStore(private val context: Context) {
         val THEME = stringPreferencesKey("theme")
         val SHOW_SYSTEM_APPS = booleanPreferencesKey("show_system_apps")
         val BLOCK_NOTIFICATIONS = booleanPreferencesKey("block_notifications")
+        val STRICT_MODE = booleanPreferencesKey("strict_mode")
         val LAST_SYNC_MS = intPreferencesKey("last_sync_ms")
     }
 
@@ -55,6 +56,20 @@ class SettingsDataStore(private val context: Context) {
         context.dataStore.data.map { it[Keys.BLOCK_NOTIFICATIONS] ?: false }
     suspend fun setBlockNotifications(v: Boolean) {
         context.dataStore.edit { it[Keys.BLOCK_NOTIFICATIONS] = v }
+    }
+
+    /**
+     * v1.4.0 STRICT MODE: user preference for whether the NEXT blocking session
+     * runs in Strict Mode. This is only a configuration flag — the actual
+     * enforcement state lives in the blocked_apps table (focusMode = true rows),
+     * which is what prevents unblocking during a live session. The preference
+     * persists so the toggle survives navigation and app restarts, but it can
+     * always be changed while no session is running.
+     */
+    val strictMode: Flow<Boolean> =
+        context.dataStore.data.map { it[Keys.STRICT_MODE] ?: false }
+    suspend fun setStrictMode(v: Boolean) {
+        context.dataStore.edit { it[Keys.STRICT_MODE] = v }
     }
 
     val lastSyncMs: Flow<Long> =

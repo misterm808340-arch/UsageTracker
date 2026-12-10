@@ -32,6 +32,11 @@ class SettingsRepositoryImpl(
     val blockNotifications: Flow<Boolean> = store.blockNotifications
     suspend fun setBlockNotifications(v: Boolean) = store.setBlockNotifications(v)
 
+    // v1.4.0 STRICT MODE preference (configuration only; live enforcement
+    // lives in the blocked_apps table — see BlockerRepositoryImpl).
+    val strictMode: Flow<Boolean> = store.strictMode
+    suspend fun setStrictMode(v: Boolean) = store.setStrictMode(v)
+
     val lastSyncMs: Flow<Long> = store.lastSyncMs
 
     fun hasUsageAccess(): Boolean = PermissionLogic.hasUsageAccess(context)

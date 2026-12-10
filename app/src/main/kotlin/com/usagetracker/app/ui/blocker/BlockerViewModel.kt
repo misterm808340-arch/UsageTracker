@@ -15,7 +15,9 @@ import kotlinx.coroutines.flow.SharingStarted
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.combine
+import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.stateIn
+import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import java.util.concurrent.TimeUnit
 
@@ -26,6 +28,11 @@ data class BlockerUiState(
     val hasDndAccess: Boolean = false,
     val hasPostNotifications: Boolean = false,
     val blockNotifications: Boolean = false,
+    // v1.4.0 STRICT MODE
+    val strictModeEnabled: Boolean = false,      // preference for the NEXT session
+    val strictSessionActive: Boolean = false,    // live session from blocked_apps (focusMode=true)
+    val strictSessionStartMs: Long? = null,
+    val strictSessionEndMs: Long? = null,
     val blocked: List<BlockedAppEntity> = emptyList(),
     val limits: List<LaunchLimitEntity> = emptyList(),
 )
@@ -53,8 +60,16 @@ class BlockerViewModel(
                 blockerRepo.observeBlocked(),
                 blockerRepo.observeLimits(),
                 settingsRepo.blockNotifications,
+                settingsRepo.strictMode,
                 permissionRefreshTick,
-            ) { blocked, limits, blockNotif, _ ->
+            ) { blocked, limits, blockNotif, strictPref, _ ->
+                // v1.4.0: derive the live Strict Mode session from the
+                // persisted blocked_apps rows (focusMode = true and expiry in
+                // the future). This state survives process death, navigation
+                // and reboot because it is recomputed from the DB on every
+                // emission — never cached in memory as a Boolean.
+                val now = System.currentTimeMillis()
+                val strictRows = blocked.filter { it.focusMode && it.expiresAtMs > now }
                 BlockerUiState(
                     loading = false,
                     hasOverlay = settingsRepo.hasOverlayPermission(),
@@ -62,10 +77,26 @@ class BlockerViewModel(
                     hasDndAccess = settingsRepo.hasDndAccess(),
                     hasPostNotifications = settingsRepo.hasPostNotifications(),
                     blockNotifications = blockNotif,
+                    strictModeEnabled = strictPref,
+                    strictSessionActive = strictRows.isNotEmpty(),
+                    strictSessionStartMs = strictRows.minOfOrNull { it.startedAtMs },
+                    strictSessionEndMs = strictRows.maxOfOrNull { it.expiresAtMs },
                     blocked = blocked,
                     limits = limits,
                 )
             }.collect { _state.value = it }
+        }
+
+        // v1.4.0: periodic cleanup of expired rows so the session state can
+        // never be stuck by a missed countdown callback (covers the
+        // "timer expires while the app is closed" edge case even when the
+        // foreground service is not running).
+        viewModelScope.launch {
+            kotlinx.coroutines.delay(5_000L)
+            while (isActive) {
+                blockerRepo.expireDue()
+                kotlinx.coroutines.delay(60_000L)
+            }
         }
     }
 
@@ -80,17 +111,41 @@ class BlockerViewModel(
 
     fun blockApp(pkg: String, label: String, minutes: Int) {
         viewModelScope.launch {
-            blockerRepo.blockApp(pkg, label, TimeUnit.MINUTES.toMillis(minutes.toLong()), focusMode = true)
+            // v1.4.0 STRICT MODE: the focusMode flag doubles as the strict
+            // marker. When the Strict Mode preference is on, the new block is
+            // created as a strict block (unblock refused until expiry). The
+            // repository also rejects conflicting sessions while a strict
+            // session is already running.
+            val strict = try {
+                settingsRepo.strictMode.first()
+            } catch (t: Throwable) { false }
+            blockerRepo.blockApp(pkg, label, TimeUnit.MINUTES.toMillis(minutes.toLong()), focusMode = strict)
             startBlockerService()
         }
     }
     fun unblock(pkg: String) {
         viewModelScope.launch {
+            // v1.4.0: goes through the repository's strict enforcement — active
+            // Strict Mode blocks are refused (force defaults to false here).
             blockerRepo.unblock(pkg)
         }
     }
     fun setBlockNotifications(v: Boolean) {
         viewModelScope.launch { settingsRepo.setBlockNotifications(v) }
+    }
+
+    /**
+     * v1.4.0 STRICT MODE toggle.
+     *  - Enabling stores the preference (a confirmation dialog is shown by the
+     *    UI before this is called).
+     *  - Disabling is REFUSED while an active Strict Mode session is running —
+     *    the user cannot turn it off mid-session to weaken the lock.
+     */
+    fun setStrictMode(v: Boolean) {
+        viewModelScope.launch {
+            if (!v && state.value.strictSessionActive) return@launch
+            settingsRepo.setStrictMode(v)
+        }
     }
     fun setLimit(pkg: String, label: String, limit: Int, enabled: Boolean) {
         viewModelScope.launch { blockerRepo.setLimit(pkg, label, limit, enabled) }

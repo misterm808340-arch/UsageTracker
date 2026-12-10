@@ -104,10 +104,20 @@ class BlockerService : Service() {
                 app.blockerRepo.expireDue()
                 val now = System.currentTimeMillis()
                 val active = blocked.filter { it.expiresAtMs > now }
+                // v1.4.0 STRICT MODE: remember the session end so the
+                // notification and overlay can render strict-specific content.
+                latestActiveStrict = active
+                    .filter { it.focusMode }
+                    .maxOfOrNull { it.expiresAtMs }
                 if (active.isEmpty()) {
                     stopForeground(STOP_FOREGROUND_REMOVE)
                     stopSelf()
                     return@collect
+                }
+                // Refresh the notification so strict status is always current.
+                runCatching {
+                    val nm = getSystemService(NOTIFICATION_SERVICE) as android.app.NotificationManager
+                    nm.notify(NOTIF_ID, buildNotification())
                 }
                 startWatcher(active.map { it.packageName }.toSet())
                 active.forEach { block -> startExpiryTimer(block) }
@@ -122,6 +132,9 @@ class BlockerService : Service() {
                 val fg = currentForegroundPackage()
                 if (fg != null && fg in packages) {
                     showOverlay(fg)
+                    // v1.4.0 STRICT MODE: keep the remaining-time label live
+                    // (~1s refresh) while the overlay is on screen.
+                    if (overlayPkg == fg) updateOverlayRemaining(fg)
                 } else {
                     removeOverlay()
                 }
@@ -134,7 +147,11 @@ class BlockerService : Service() {
         expiryJobs[block.packageName] = ioScope.launch {
             val ms = (block.expiresAtMs - System.currentTimeMillis()).coerceAtLeast(0L)
             delay(ms)
-            (applicationContext as UsageTrackerApplication).blockerRepo.unblock(block.packageName)
+            // v1.4.0 STRICT MODE: the expiry timer MUST bypass the strict
+            // refusal (force = true) — otherwise a strict block could never
+            // end and the session would be permanently stuck.
+            (applicationContext as UsageTrackerApplication)
+                .blockerRepo.unblock(block.packageName, force = true)
         }
     }
 
@@ -185,6 +202,8 @@ class BlockerService : Service() {
         }
         val view = (getSystemService(LAYOUT_INFLATER_SERVICE) as LayoutInflater)
             .inflate(R.layout.blocker_overlay, null)
+        // v1.4.0 STRICT MODE: strict-specific subtitle/remaining content is
+        // applied by applyOverlayStrictInfo() below (async row lookup).
         view.findViewById<TextView>(R.id.blocker_overlay_text).text =
             getString(R.string.blocker_overlay_text)
         view.findViewById<Button>(R.id.blocker_overlay_close).apply {
@@ -199,6 +218,74 @@ class BlockerService : Service() {
             overlay = view
             overlayPkg = pkg
         }
+        applyOverlayStrictInfo(pkg, view)
+    }
+
+    /**
+     * v1.4.0 STRICT MODE: populate the overlay's subtitle/remaining views for
+     * a strict block. Runs on IO — reads the row once and posts the UI update
+     * back to the main scope.
+     */
+    private fun applyOverlayStrictInfo(pkg: String, view: View) {
+        ioScope.launch {
+            val row = (applicationContext as UsageTrackerApplication)
+                .blockerRepo.activeBlocksFor(pkg)
+            val strict = row?.focusMode == true && row.expiresAtMs > System.currentTimeMillis()
+            launch(kotlinx.coroutines.Dispatchers.Main) {
+                val subtitle = view.findViewById<TextView>(R.id.blocker_overlay_subtitle)
+                val remaining = view.findViewById<TextView>(R.id.blocker_overlay_remaining)
+                if (strict && row != null) {
+                    subtitle.text = getString(R.string.strict_overlay_subtitle)
+                    subtitle.visibility = View.VISIBLE
+                    remaining.visibility = View.VISIBLE
+                    val endClock = java.text.SimpleDateFormat("h:mm a", java.util.Locale.getDefault())
+                        .format(java.util.Date(row.expiresAtMs))
+                    remaining.text = getString(
+                        R.string.strict_overlay_remaining,
+                        formatRemaining(row.expiresAtMs - System.currentTimeMillis()),
+                        endClock,
+                    )
+                } else {
+                    subtitle.visibility = View.GONE
+                    remaining.visibility = View.GONE
+                }
+            }
+        }
+    }
+
+    /**
+     * v1.4.0 STRICT MODE: refresh the remaining-time label on the currently
+     * shown overlay (~every watcher poll). Safe no-op for normal blocks.
+     */
+    private fun updateOverlayRemaining(pkg: String) {
+        val view = overlay ?: return
+        ioScope.launch {
+            val row = (applicationContext as UsageTrackerApplication)
+                .blockerRepo.activeBlocksFor(pkg) ?: return@launch
+            if (row.expiresAtMs <= System.currentTimeMillis()) return@launch
+            val endClock = java.text.SimpleDateFormat("h:mm a", java.util.Locale.getDefault())
+                .format(java.util.Date(row.expiresAtMs))
+            launch(kotlinx.coroutines.Dispatchers.Main) {
+                val remaining = view.findViewById<TextView>(R.id.blocker_overlay_remaining)
+                    ?: return@launch
+                if (remaining.visibility != View.VISIBLE) return@launch
+                remaining.text = getString(
+                    R.string.strict_overlay_remaining,
+                    formatRemaining(row.expiresAtMs - System.currentTimeMillis()),
+                    endClock,
+                )
+            }
+        }
+    }
+
+    /** v1.4.0: HH:MM:SS remaining formatter for the strict overlay. */
+    private fun formatRemaining(ms: Long): String {
+        val totalSec = (ms / 1000L).coerceAtLeast(0L)
+        val h = totalSec / 3600L
+        val m = (totalSec % 3600L) / 60L
+        val s = totalSec % 60L
+        return if (h > 0) String.format(java.util.Locale.US, "%02d:%02d:%02d", h, m, s)
+        else String.format(java.util.Locale.US, "%02d:%02d", m, s)
     }
 
     private fun removeOverlay() {
@@ -215,14 +302,36 @@ class BlockerService : Service() {
         // 13+ when the channel is created), but we fall back to a basic
         // NotificationCompat.Builder to avoid a hard crash if the channel was
         // somehow not created (e.g. pre-O devices).
-        return androidx.core.app.NotificationCompat.Builder(this, CHANNEL_ID)
+        //
+        // v1.4.0 STRICT MODE: when a strict session is running, the
+        // notification title/description change to reflect the lock. No Stop
+        // or Unblock action is ever exposed here.
+        val strictActive = latestActiveStrict
+        val builder = androidx.core.app.NotificationCompat.Builder(this, CHANNEL_ID)
             .setSmallIcon(android.R.drawable.ic_lock_lock)
-            .setContentTitle(getString(R.string.app_name))
-            .setContentText(getString(R.string.blocker_notification_text))
             .setOngoing(true)
             .setPriority(androidx.core.app.NotificationCompat.PRIORITY_LOW)
-            .build()
+        if (strictActive != null) {
+            val endClock = java.text.SimpleDateFormat("h:mm a", java.util.Locale.getDefault())
+                .format(java.util.Date(strictActive))
+            builder
+                .setContentTitle(getString(R.string.strict_notif_title))
+                .setContentText(getString(R.string.strict_notif_text, endClock))
+        } else {
+            builder
+                .setContentTitle(getString(R.string.app_name))
+                .setContentText(getString(R.string.blocker_notification_text))
+        }
+        return builder.build()
     }
+
+    /**
+     * v1.4.0: end timestamp of the active strict session (or null). Written by
+     * [observeBlocks] on every DB emission so [buildNotification] and the
+     * overlay can render strict-specific content without extra DB reads.
+     */
+    @Volatile
+    private var latestActiveStrict: Long? = null
 
     override fun onDestroy() {
         scope.cancel()

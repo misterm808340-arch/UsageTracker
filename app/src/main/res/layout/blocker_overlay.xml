@@ -1,4 +1,11 @@
 <?xml version="1.0" encoding="utf-8"?>
+<!--
+    v1.4.0 STRICT MODE: adds blocker_overlay_subtitle and
+    blocker_overlay_remaining TextViews. For strict blocks the service shows
+    "Strict Mode is active. Stay focused." plus a live remaining-time label
+    and the session end clock. For normal blocks both views stay GONE and the
+    overlay looks exactly like before.
+-->
 <LinearLayout xmlns:android="http://schemas.android.com/apk/res/android"
     android:layout_width="match_parent"
     android:layout_height="match_parent"
@@ -21,13 +28,34 @@
         android:textSize="20sp"
         android:textStyle="bold"
         android:textColor="#2A1F17"
+        android:gravity="center" />
+
+    <TextView
+        android:id="@+id/blocker_overlay_subtitle"
+        android:layout_width="wrap_content"
+        android:layout_height="wrap_content"
+        android:textSize="15sp"
+        android:textColor="#6B5847"
         android:gravity="center"
-        android:layout_marginBottom="32dp" />
+        android:layout_marginTop="8dp"
+        android:visibility="gone" />
+
+    <TextView
+        android:id="@+id/blocker_overlay_remaining"
+        android:layout_width="wrap_content"
+        android:layout_height="wrap_content"
+        android:textSize="34sp"
+        android:textStyle="bold"
+        android:textColor="#B08D3F"
+        android:gravity="center"
+        android:layout_marginTop="20dp"
+        android:visibility="gone" />
 
     <Button
         android:id="@+id/blocker_overlay_close"
         android:layout_width="wrap_content"
         android:layout_height="wrap_content"
+        android:layout_marginTop="32dp"
         android:text="@string/blocker_overlay_close"
         android:backgroundTint="#B08D3F"
         android:textColor="#FFFFFF"
