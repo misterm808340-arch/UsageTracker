@@ -1,0 +1,1094 @@
+     1→package com.usagetracker.app.ui.blocker
+     2→
+     3→import android.widget.Toast
+     4→import androidx.activity.compose.rememberLauncherForActivityResult
+     5→import androidx.activity.result.contract.ActivityResultContracts
+     6→import androidx.compose.foundation.Image
+     7→import androidx.compose.foundation.background
+     8→import androidx.compose.foundation.border
+     9→import androidx.compose.foundation.clickable
+    10→import androidx.compose.foundation.layout.Arrangement
+    11→import androidx.compose.foundation.layout.Box
+    12→import androidx.compose.foundation.layout.Column
+    13→import androidx.compose.foundation.layout.Row
+    14→import androidx.compose.foundation.layout.Spacer
+    15→import androidx.compose.foundation.layout.fillMaxSize
+    16→import androidx.compose.foundation.layout.fillMaxWidth
+    17→import androidx.compose.foundation.layout.height
+    18→import androidx.compose.foundation.layout.padding
+    19→import androidx.compose.foundation.layout.size
+    20→import androidx.compose.foundation.lazy.LazyColumn
+    21→import androidx.compose.foundation.lazy.items
+    22→import androidx.compose.foundation.rememberScrollState
+    23→import androidx.compose.foundation.shape.CircleShape
+    24→import androidx.compose.foundation.shape.RoundedCornerShape
+    25→import androidx.compose.foundation.verticalScroll
+    26→import androidx.compose.material.icons.Icons
+    27→import androidx.compose.material.icons.outlined.Add
+    28→import androidx.compose.material.icons.outlined.Close
+    29→import androidx.compose.material.icons.outlined.Lock
+    30→import androidx.compose.material.icons.outlined.Schedule
+    31→import androidx.compose.material3.AlertDialog
+    32→import androidx.compose.material3.Button
+    33→import androidx.compose.material3.ButtonDefaults
+    34→import androidx.compose.material3.Icon
+    35→import androidx.compose.material3.IconButton
+    36→import androidx.compose.material3.MaterialTheme
+    37→import androidx.compose.material3.OutlinedButton
+    38→import androidx.compose.material3.OutlinedTextField
+    39→import androidx.compose.material3.Surface
+    40→import androidx.compose.material3.Switch
+    41→import androidx.compose.material3.Text
+    42→import androidx.compose.material3.TextButton
+    43→import androidx.compose.runtime.Composable
+    44→import androidx.compose.runtime.LaunchedEffect
+    45→import androidx.compose.runtime.getValue
+    46→import androidx.compose.runtime.mutableStateOf
+    47→import androidx.compose.runtime.produceState
+    48→import androidx.compose.runtime.remember
+    49→import androidx.compose.runtime.rememberCoroutineScope
+    50→import androidx.compose.runtime.setValue
+    51→import androidx.compose.ui.Alignment
+    52→import androidx.compose.ui.Modifier
+    53→import androidx.compose.ui.draw.clip
+    54→import androidx.compose.ui.graphics.asImageBitmap
+    55→import androidx.compose.ui.graphics.Color
+    56→import androidx.compose.ui.platform.LocalContext
+    57→import androidx.compose.ui.res.stringResource
+    58→import androidx.compose.ui.text.font.FontWeight
+    59→import androidx.compose.ui.text.style.TextAlign
+    60→import androidx.compose.ui.unit.dp
+    61→import com.usagetracker.app.R
+    62→import com.usagetracker.app.data.datasource.AppIconCache
+    63→import com.usagetracker.app.data.local.entity.AppInfoEntity
+    64→import com.usagetracker.app.data.local.entity.BlockedAppEntity
+    65→import com.usagetracker.app.data.local.entity.LaunchLimitEntity
+    66→import com.usagetracker.app.domain.util.PermissionLogic
+    67→import com.usagetracker.app.ui.components.SectionHeader
+    68→import com.usagetracker.app.ui.theme.Danger
+    69→import com.usagetracker.app.ui.theme.Success
+    70→import com.usagetracker.app.util.TimeFormat
+    71→import kotlinx.coroutines.Dispatchers
+    72→import kotlinx.coroutines.delay
+    73→import kotlinx.coroutines.launch
+    74→import kotlinx.coroutines.withContext
+    75→import java.util.Locale
+    76→import java.util.concurrent.TimeUnit
+    77→
+    78→@Composable
+    79→fun BlockerScreen(
+    80→    state: BlockerUiState,
+    81→    onBlockApp: (String, String, Int) -> Unit,
+    82→    onUnblock: (String) -> Unit,
+    83→    onSetBlockNotifications: (Boolean) -> Unit,
+    84→    onSetLimit: (String, String, Int, Boolean) -> Unit,
+    85→    onRemoveLimit: (String) -> Unit,
+    86→    onListInstalled: suspend () -> List<AppInfoEntity>,
+    87→    onResume: () -> Unit = {},
+    88→    onSetStrictMode: (Boolean) -> Unit = {},
+    89→) {
+    90→    val ctx = LocalContext.current
+    91→    val scope = rememberCoroutineScope()
+    92→    var pickerOpen by remember { mutableStateOf(false) }
+    93→    var limitPickerOpen by remember { mutableStateOf(false) }
+    94→
+    95→    // v1.4.0 STRICT MODE UI state
+    96→    var strictConfirmOpen by remember { mutableStateOf(false) }   // enable-strict dialog
+    97→    var pendingPick by remember { mutableStateOf<Triple<String, String, Int>?>(null) } // pre-start confirm
+    98→    var wasStrictActive by remember { mutableStateOf(false) }
+    99→
+   100→    // v1.4.0: 1-second tick so countdown timers and expiry filtering stay live
+   101→    // even if no DB emission arrives (e.g. service not running).
+   102→    var nowMs by remember { mutableStateOf(System.currentTimeMillis()) }
+   103→    LaunchedEffect(Unit) {
+   104→        while (true) {
+   105→            delay(1_000L)
+   106→            nowMs = System.currentTimeMillis()
+   107→        }
+   108→    }
+   109→
+   110→    // v1.4.0: session-completed toast — fires exactly once on the
+   111→    // strict-active -> inactive transition (expiry, not manual unblock).
+   112→    LaunchedEffect(state.strictSessionActive) {
+   113→        if (wasStrictActive && !state.strictSessionActive) {
+   114→            Toast.makeText(
+   115→                ctx,
+   116→                ctx.getString(R.string.strict_completed_title) + " " +
+   117→                    ctx.getString(R.string.strict_completed_body),
+   118→                Toast.LENGTH_LONG,
+   119→            ).show()
+   120→        }
+   121→        wasStrictActive = state.strictSessionActive
+   122→    }
+   123→
+   124→    // v1.3.0-fix: lifecycle-safe runtime permission launcher for POST_NOTIFICATIONS.
+   125→    // Registered at the composable scope so it survives recomposition and config
+   126→    // changes. The result callback is a no-op — the BlockerViewModel re-checks
+   127→    // hasPostNotifications on resume (see onResume callback).
+   128→    val notifPermissionLauncher = rememberLauncherForActivityResult(
+   129→        ActivityResultContracts.RequestPermission(),
+   130→    ) { /* result ignored; permission state is re-checked on resume */ }
+   131→
+   132→    // v1.3.0-fix: re-check all four permission flags whenever the screen becomes
+   133→    // visible. This catches the user granting/denying a permission in the system
+   134→    // Settings screen and returning to the app — without this, the cards stay
+   135→    // stale because the underlying combine only re-emits on blocked/limits/
+   136→    // blockNotifications changes.
+   137→    val lifecycleOwner = androidx.lifecycle.compose.LocalLifecycleOwner.current
+   138→    androidx.compose.runtime.DisposableEffect(lifecycleOwner) {
+   139→        val observer = androidx.lifecycle.LifecycleEventObserver { _, event ->
+   140→            if (event == androidx.lifecycle.Lifecycle.Event.ON_RESUME) {
+   141→                onResume()
+   142→            }
+   143→        }
+   144→        lifecycleOwner.lifecycle.addObserver(observer)
+   145→        onDispose { lifecycleOwner.lifecycle.removeObserver(observer) }
+   146→    }
+   147→
+   148→    Column(
+   149→        modifier = Modifier
+   150→            .fillMaxSize()
+   151→            .background(MaterialTheme.colorScheme.background)
+   152→            .verticalScroll(rememberScrollState())
+   153→            .padding(16.dp),
+   154→    ) {
+   155→        Text(
+   156→            "Blocker",
+   157→            style = MaterialTheme.typography.headlineMedium,
+   158→            color = MaterialTheme.colorScheme.onBackground,
+   159→            fontWeight = FontWeight.Bold,
+   160→        )
+   161→
+   162→        Spacer(Modifier.height(16.dp))
+   163→        SectionHeader("Permissions")
+   164→
+   165→        PermissionCard(
+   166→            title = "Display over other apps",
+   167→            desc = "Covers blocked apps with a focus screen",
+   168→            granted = state.hasOverlay,
+   169→            onGrant = { ctx.startActivity(PermissionLogic.overlaySettingsIntent(ctx)) },
+   170→        )
+   171→        PermissionCard(
+   172→            title = "Usage Access",
+   173→            desc = "Required to detect app launches",
+   174→            granted = state.hasUsageAccess,
+   175→            onGrant = { ctx.startActivity(PermissionLogic.usageAccessSettingsIntent()) },
+   176→        )
+   177→        PermissionCard(
+   178→            title = "Do Not Disturb access",
+   179→            desc = "Blocks notifications when an app is blocked",
+   180→            granted = state.hasDndAccess,
+   181→            onGrant = { ctx.startActivity(PermissionLogic.notificationPolicyAccessIntent()) },
+   182→        )
+   183→        // v1.3.0-fix: Notifications permission now uses the runtime
+   184→        // ActivityResultContracts.RequestPermission() flow on Android 13+ — first
+   185→        // tap shows the system permission dialog; if the user denies it (or has
+   186→        // previously denied it permanently), the next tap falls back to opening
+   187→        // this app's notification settings so they can re-enable it manually.
+   188→        NotificationPermissionCard(
+   189→            granted = state.hasPostNotifications,
+   190→            onRequestRuntime = { notifPermissionLauncher.launch(android.Manifest.permission.POST_NOTIFICATIONS) },
+   191→            onOpenSettings = { ctx.startActivity(PermissionLogic.notificationPermissionIntent(ctx)) },
+   192→        )
+   193→
+   194→        SectionHeader("Notifications")
+   195→        Surface(
+   196→            modifier = Modifier.fillMaxWidth(),
+   197→            shape = MaterialTheme.shapes.medium,
+   198→            color = MaterialTheme.colorScheme.surface,
+   199→        ) {
+   200→            Row(
+   201→                modifier = Modifier.padding(12.dp),
+   202→                verticalAlignment = Alignment.CenterVertically,
+   203→            ) {
+   204→                Column(modifier = Modifier.weight(1f)) {
+   205→                    Text("Block all notifications while focusing",
+   206→                        style = MaterialTheme.typography.bodyLarge,
+   207→                        color = MaterialTheme.colorScheme.onSurface)
+   208→                    if (!state.hasDndAccess) {
+   209→                        Text("Grant Do Not Disturb access to enable",
+   210→                            style = MaterialTheme.typography.bodySmall,
+   211→                            color = MaterialTheme.colorScheme.onSurfaceVariant)
+   212→                    }
+   213→                }
+   214→                Switch(
+   215→                    checked = state.blockNotifications,
+   216→                    onCheckedChange = onSetBlockNotifications,
+   217→                    enabled = state.hasDndAccess,
+   218→                )
+   219→            }
+   220→        }
+   221→
+   222→        SectionHeader("App Blocking")
+   223→        Text(
+   224→            "Block selected apps for a set duration. The app is covered by a focus screen until the timer ends.",
+   225→            style = MaterialTheme.typography.bodyMedium,
+   226→            color = MaterialTheme.colorScheme.onSurfaceVariant,
+   227→        )
+   228→        Spacer(Modifier.height(8.dp))
+   229→
+   230→        // v1.4.0 STRICT MODE: live session banner. Shown INSTEAD of normal
+   231→        // unblock controls while a strict session runs. Countdown is computed
+   232→        // from the persisted absolute expiry (expiryTimestamp - now), so it
+   233→        // survives navigation, process recreation, and device restart.
+   234→        if (state.strictSessionActive) {
+   235→            StrictActiveCard(
+   236→                state = state,
+   237→                nowMs = nowMs,
+   238→            )
+   239→            Spacer(Modifier.height(8.dp))
+   240→        }
+   241→
+   242→        // v1.4.0 STRICT MODE toggle. The Switch is disabled while a strict
+   243→        // session is running — the user cannot weaken the lock mid-session.
+   244→        StrictModeCard(
+   245→            enabled = state.strictModeEnabled,
+   246→            sessionActive = state.strictSessionActive,
+   247→            onToggle = { want ->
+   248→                if (want) {
+   249→                    strictConfirmOpen = true   // confirmation dialog before enabling
+   250→                } else {
+   251→                    onSetStrictMode(false)     // VM refuses if a session is active
+   252→                }
+   253→            },
+   254→        )
+   255→        Spacer(Modifier.height(8.dp))
+   256→
+   257→        val activeStrictRows = state.blocked.filter { it.focusMode && it.expiresAtMs > nowMs }
+   258→        if (activeStrictRows.isNotEmpty()) {
+   259→            activeStrictRows.forEach { b ->
+   260→                BlockedAppRow(
+   261→                    b = b,
+   262→                    strict = true,
+   263→                    onUnblock = {},
+   264→                )
+   265→                Spacer(Modifier.height(4.dp))
+   266→            }
+   267→        }
+   268→        val normalRows = state.blocked.filter { !(it.focusMode && it.expiresAtMs > nowMs) }
+   269→            .filter { it.expiresAtMs > nowMs }
+   270→        if (normalRows.isNotEmpty()) {
+   271→            normalRows.forEach { b ->
+   272→                BlockedAppRow(
+   273→                    b = b,
+   274→                    strict = false,
+   275→                    onUnblock = { onUnblock(b.packageName) },
+   276→                )
+   277→                Spacer(Modifier.height(4.dp))
+   278→            }
+   279→        }
+   280→        if (state.blocked.none { it.expiresAtMs > nowMs }) {
+   281→            Surface(
+   282→                modifier = Modifier.fillMaxWidth(),
+   283→                shape = MaterialTheme.shapes.medium,
+   284→                color = MaterialTheme.colorScheme.surface,
+   285→            ) {
+   286→                Text(
+   287→                    "No apps currently blocked",
+   288→                    style = MaterialTheme.typography.bodyMedium,
+   289→                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+   290→                    modifier = Modifier.padding(16.dp),
+   291→                )
+   292→            }
+   293→        }
+   294→
+   295→        Spacer(Modifier.height(8.dp))
+   296→        // v1.4.0: during an active strict session these are disabled — the
+   297→        // repository would refuse the block anyway (no conflicting sessions).
+   298→        Button(
+   299→            onClick = { pickerOpen = true },
+   300→            modifier = Modifier.fillMaxWidth(),
+   301→            enabled = !state.strictSessionActive,
+   302→            colors = ButtonDefaults.buttonColors(
+   303→                containerColor = MaterialTheme.colorScheme.primary,
+   304→                contentColor = MaterialTheme.colorScheme.onPrimary,
+   305→            ),
+   306→        ) {
+   307→            Icon(Icons.Outlined.Add, contentDescription = null)
+   308→            Spacer(Modifier.size(6.dp))
+   309→            Text("Choose apps & set timer")
+   310→        }
+   311→
+   312→        SectionHeader("Daily Limits")
+   313→        Text(
+   314→            "Limit how many times an app can be opened per day.",
+   315→            style = MaterialTheme.typography.bodyMedium,
+   316→            color = MaterialTheme.colorScheme.onSurfaceVariant,
+   317→        )
+   318→        Spacer(Modifier.height(8.dp))
+   319→
+   320→        if (state.limits.isNotEmpty()) {
+   321→            state.limits.forEach { l ->
+   322→                LimitRow(l = l, onRemove = { onRemoveLimit(l.packageName) }, onEdit = { limitPickerOpen = true })
+   323→                Spacer(Modifier.height(4.dp))
+   324→            }
+   325→        } else {
+   326→            Text(
+   327→                "No daily limits set.",
+   328→                style = MaterialTheme.typography.bodyMedium,
+   329→                color = MaterialTheme.colorScheme.onSurfaceVariant,
+   330→                modifier = Modifier.padding(8.dp),
+   331→            )
+   332→        }
+   333→
+   334→        Spacer(Modifier.height(8.dp))
+   335→        OutlinedButton(
+   336→            onClick = { limitPickerOpen = true },
+   337→            modifier = Modifier.fillMaxWidth(),
+   338→            enabled = !state.strictSessionActive,
+   339→        ) {
+   340→            Icon(Icons.Outlined.Schedule, contentDescription = null)
+   341→            Spacer(Modifier.size(6.dp))
+   342→            Text("Add daily limit")
+   343→        }
+   344→
+   345→        Spacer(Modifier.height(24.dp))
+   346→    }
+   347→
+   348→    if (pickerOpen) {
+   349→        AppPickerDialog(
+   350→            onDismiss = { pickerOpen = false },
+   351→            onPick = { pkg, label, minutes ->
+   352→                pickerOpen = false
+   353→                // v1.4.0 STRICT MODE: when strict is on, show a final
+   354→                // confirmation with the app, duration, end time and strict
+   355→                // status before creating the immutable session. Normal mode
+   356→                // keeps the original one-tap flow.
+   357→                if (state.strictModeEnabled) {
+   358→                    pendingPick = Triple(pkg, label, minutes)
+   359→                } else {
+   360→                    onBlockApp(pkg, label, minutes)
+   361→                }
+   362→            },
+   363→            listInstalled = onListInstalled,
+   364→        )
+   365→    }
+   366→    if (limitPickerOpen) {
+   367→        LimitEditDialog(
+   368→            onDismiss = { limitPickerOpen = false },
+   369→            onConfirm = { pkg, label, limit ->
+   370→                onSetLimit(pkg, label, limit, true)
+   371→                limitPickerOpen = false
+   372→            },
+   373→            listInstalled = onListInstalled,
+   374→        )
+   375→    }
+   376→
+   377→    // v1.4.0: "Enable Strict Mode?" confirmation dialog.
+   378→    if (strictConfirmOpen) {
+   379→        AlertDialog(
+   380→            onDismissRequest = { strictConfirmOpen = false },
+   381→            title = { Text(stringResource(R.string.strict_enable_dialog_title)) },
+   382→            text = {
+   383→                Column {
+   384→                    Row(verticalAlignment = Alignment.CenterVertically) {
+   385→                        Icon(
+   386→                            Icons.Outlined.Lock,
+   387→                            contentDescription = null,
+   388→                            tint = MaterialTheme.colorScheme.primary,
+   389→                            modifier = Modifier.size(28.dp),
+   390→                        )
+   391→                        Spacer(Modifier.size(10.dp))
+   392→                        Text(
+   393→                            stringResource(R.string.strict_mode_title),
+   394→                            style = MaterialTheme.typography.titleMedium,
+   395→                            color = MaterialTheme.colorScheme.onSurface,
+   396→                            fontWeight = FontWeight.SemiBold,
+   397→                        )
+   398→                    }
+   399→                    Spacer(Modifier.height(10.dp))
+   400→                    Text(
+   401→                        stringResource(R.string.strict_enable_dialog_text),
+   402→                        style = MaterialTheme.typography.bodyMedium,
+   403→                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+   404→                    )
+   405→                }
+   406→            },
+   407→            confirmButton = {
+   408→                TextButton(onClick = {
+   409→                    onSetStrictMode(true)
+   410→                    strictConfirmOpen = false
+   411→                }) { Text(stringResource(R.string.strict_enable_confirm)) }
+   412→            },
+   413→            dismissButton = {
+   414→                TextButton(onClick = { strictConfirmOpen = false }) {
+   415→                    Text(stringResource(R.string.strict_cancel))
+   416→                }
+   417→            },
+   418→        )
+   419→    }
+   420→
+   421→    // v1.4.0: pre-start confirmation — summary of app, duration, end time and
+   422→    // Strict Mode status, per the activation flow spec.
+   423→    pendingPick?.let { pick ->
+   424→        val (pkg, label, minutes) = pick
+   425→        val endMs = nowMs + TimeUnit.MINUTES.toMillis(minutes.toLong())
+   426→        val endClock = java.text.SimpleDateFormat("h:mm a", Locale.getDefault())
+   427→            .format(java.util.Date(endMs))
+   428→        AlertDialog(
+   429→            onDismissRequest = { pendingPick = null },
+   430→            title = { Text(stringResource(R.string.strict_start_confirm_title)) },
+   431→            text = {
+   432→                Column {
+   433→                    Text(
+   434→                        stringResource(R.string.strict_start_confirm_body, label,
+   435→                            "" + minutes + (if (minutes == 1) " minute" else " minutes"), endClock),
+   436→                        style = MaterialTheme.typography.bodyMedium,
+   437→                        color = MaterialTheme.colorScheme.onSurface,
+   438→                    )
+   439→                    Spacer(Modifier.height(12.dp))
+   440→                    Row(verticalAlignment = Alignment.CenterVertically) {
+   441→                        Icon(
+   442→                            Icons.Outlined.Lock,
+   443→                            contentDescription = null,
+   444→                            tint = MaterialTheme.colorScheme.primary,
+   445→                            modifier = Modifier.size(18.dp),
+   446→                        )
+   447→                        Spacer(Modifier.size(8.dp))
+   448→                        Text(
+   449→                            stringResource(R.string.strict_active_badge),
+   450→                            style = MaterialTheme.typography.labelMedium,
+   451→                            color = MaterialTheme.colorScheme.primary,
+   452→                            fontWeight = FontWeight.SemiBold,
+   453→                        )
+   454→                    }
+   455→                }
+   456→            },
+   457→            confirmButton = {
+   458→                Button(onClick = {
+   459→                    onBlockApp(pkg, label, minutes)
+   460→                    pendingPick = null
+   461→                }) {
+   462→                    Text(stringResource(R.string.strict_start_confirm_cta))
+   463→                }
+   464→            },
+   465→            dismissButton = {
+   466→                TextButton(onClick = { pendingPick = null }) {
+   467→                    Text(stringResource(R.string.strict_cancel))
+   468→                }
+   469→            },
+   470→        )
+   471→    }
+   472→}
+   473→
+   474→/**
+   475→ * v1.4.0 STRICT MODE configuration card. Lives inside the App Blocking
+   476→ * section. Lock icon + title + subtitle + ON/OFF switch, matching the
+   477→ * existing cream/gold design language. The switch is disabled while a strict
+   478→ * session is running — the lock cannot be weakened mid-session.
+   479→ */
+   480→@Composable
+   481→private fun StrictModeCard(
+   482→    enabled: Boolean,
+   483→    sessionActive: Boolean,
+   484→    onToggle: (Boolean) -> Unit,
+   485→) {
+   486→    Surface(
+   487→        modifier = Modifier
+   488→            .fillMaxWidth()
+   489→            .then(
+   490→                if (enabled) Modifier.border(
+   491→                    1.dp,
+   492→                    MaterialTheme.colorScheme.primary.copy(alpha = 0.5f),
+   493→                    MaterialTheme.shapes.medium,
+   494→                ) else Modifier
+   495→            ),
+   496→        shape = MaterialTheme.shapes.medium,
+   497→        color = if (enabled) MaterialTheme.colorScheme.primaryContainer
+   498→                else MaterialTheme.colorScheme.surface,
+   499→    ) {
+   500→        Row(
+   501→            modifier = Modifier.padding(12.dp),
+   502→            verticalAlignment = Alignment.CenterVertically,
+   503→        ) {
+   504→            Icon(
+   505→                Icons.Outlined.Lock,
+   506→                contentDescription = null,
+   507→                tint = if (enabled) MaterialTheme.colorScheme.primary
+   508→                       else MaterialTheme.colorScheme.onSurfaceVariant,
+   509→                modifier = Modifier.size(24.dp),
+   510→            )
+   511→            Spacer(Modifier.size(12.dp))
+   512→            Column(modifier = Modifier.weight(1f)) {
+   513→                Text(
+   514→                    stringResource(R.string.strict_mode_title),
+   515→                    style = MaterialTheme.typography.bodyLarge,
+   516→                    color = if (enabled) MaterialTheme.colorScheme.onPrimaryContainer
+   517→                            else MaterialTheme.colorScheme.onSurface,
+   518→                    fontWeight = FontWeight.Medium,
+   519→                )
+   520→                Text(
+   521→                    stringResource(R.string.strict_mode_subtitle),
+   522→                    style = MaterialTheme.typography.bodySmall,
+   523→                    color = if (enabled) MaterialTheme.colorScheme.onPrimaryContainer.copy(alpha = 0.7f)
+   524→                            else MaterialTheme.colorScheme.onSurfaceVariant,
+   525→                )
+   526→                if (sessionActive) {
+   527→                    Spacer(Modifier.height(4.dp))
+   528→                    Text(
+   529→                        stringResource(R.string.strict_active_badge),
+   530→                        style = MaterialTheme.typography.labelMedium,
+   531→                        color = MaterialTheme.colorScheme.primary,
+   532→                        fontWeight = FontWeight.SemiBold,
+   533→                    )
+   534→                }
+   535→            }
+   536→            Switch(
+   537→                checked = enabled,
+   538→                onCheckedChange = onToggle,
+   539→                enabled = !sessionActive,
+   540→            )
+   541→        }
+   542→    }
+   543→}
+   544→
+   545→/**
+   546→ * v1.4.0 STRICT MODE active-session card. Shows the live countdown computed
+   547→ * from the persisted absolute expiry timestamp, the locked apps, and the
+   548→ * session start/end clock times. No unblock or stop control exists here.
+   549→ */
+   550→@Composable
+   551→private fun StrictActiveCard(
+   552→    state: BlockerUiState,
+   553→    nowMs: Long,
+   554→) {
+   555→    val endMs = state.strictSessionEndMs ?: return
+   556→    val startMs = state.strictSessionStartMs
+   557→    val remainingMs = (endMs - nowMs).coerceAtLeast(0L)
+   558→
+   559→    val totalSec = remainingMs / 1000L
+   560→    val h = totalSec / 3600L
+   561→    val m = (totalSec % 3600L) / 60L
+   562→    val s = totalSec % 60L
+   563→    val countdown = if (h > 0) String.format(Locale.US, "%02d:%02d:%02d", h, m, s)
+   564→                    else String.format(Locale.US, "%02d:%02d", m, s)
+   565→
+   566→    val endClock = java.text.SimpleDateFormat("h:mm a", Locale.getDefault())
+   567→        .format(java.util.Date(endMs))
+   568→    val startClock = startMs?.let {
+   569→        java.text.SimpleDateFormat("h:mm a", Locale.getDefault()).format(java.util.Date(it))
+   570→    }
+   571→
+   572→    val strictApps = state.blocked.filter { it.focusMode && it.expiresAtMs > nowMs }
+   573→
+   574→    Surface(
+   575→        modifier = Modifier
+   576→            .fillMaxWidth()
+   577→            .border(
+   578→                1.dp,
+   579→                MaterialTheme.colorScheme.primary.copy(alpha = 0.6f),
+   580→                MaterialTheme.shapes.large,
+   581→            ),
+   582→        shape = MaterialTheme.shapes.large,
+   583→        color = MaterialTheme.colorScheme.primaryContainer,
+   584→    ) {
+   585→        Column(modifier = Modifier.padding(20.dp)) {
+   586→            // Badge
+   587→            Row(verticalAlignment = Alignment.CenterVertically) {
+   588→                Icon(
+   589→                    Icons.Outlined.Lock,
+   590→                    contentDescription = null,
+   591→                    tint = MaterialTheme.colorScheme.primary,
+   592→                    modifier = Modifier.size(20.dp),
+   593→                )
+   594→                Spacer(Modifier.size(8.dp))
+   595→                Text(
+   596→                    stringResource(R.string.strict_active_badge),
+   597→                    style = MaterialTheme.typography.labelLarge,
+   598→                    color = MaterialTheme.colorScheme.primary,
+   599→                    fontWeight = FontWeight.Bold,
+   600→                )
+   601→            }
+   602→            Spacer(Modifier.height(10.dp))
+   603→
+   604→            // Countdown
+   605→            Text(
+   606→                text = stringResource(R.string.strict_remaining_format, countdown),
+   607→                style = MaterialTheme.typography.displayMedium,
+   608→                color = MaterialTheme.colorScheme.onPrimaryContainer,
+   609→                fontWeight = FontWeight.Bold,
+   610→            )
+   611→            Spacer(Modifier.height(4.dp))
+   612→            Text(
+   613→                text = stringResource(R.string.strict_active_apps_locked),
+   614→                style = MaterialTheme.typography.bodyLarge,
+   615→                color = MaterialTheme.colorScheme.onPrimaryContainer,
+   616→            )
+   617→            Spacer(Modifier.height(2.dp))
+   618→            Text(
+   619→                text = stringResource(R.string.strict_active_hint),
+   620→                style = MaterialTheme.typography.bodySmall,
+   621→                color = MaterialTheme.colorScheme.onPrimaryContainer.copy(alpha = 0.7f),
+   622→            )
+   623→            Spacer(Modifier.height(10.dp))
+   624→
+   625→            // Session start / end clocks
+   626→            if (startClock != null) {
+   627→                Text(
+   628→                    text = stringResource(R.string.strict_session_started, startClock),
+   629→                    style = MaterialTheme.typography.bodySmall,
+   630→                    color = MaterialTheme.colorScheme.onPrimaryContainer.copy(alpha = 0.7f),
+   631→                )
+   632→            }
+   633→            Text(
+   634→                text = stringResource(R.string.strict_session_ends, endClock),
+   635→                style = MaterialTheme.typography.bodySmall,
+   636→                color = MaterialTheme.colorScheme.onPrimaryContainer.copy(alpha = 0.7f),
+   637→            )
+   638→
+   639→            // Locked apps list
+   640→            if (strictApps.isNotEmpty()) {
+   641→                Spacer(Modifier.height(10.dp))
+   642→                strictApps.forEach { app ->
+   643→                    Row(
+   644→                        modifier = Modifier.padding(vertical = 2.dp),
+   645→                        verticalAlignment = Alignment.CenterVertically,
+   646→                    ) {
+   647→                        Icon(
+   648→                            Icons.Outlined.Lock,
+   649→                            contentDescription = null,
+   650→                            tint = MaterialTheme.colorScheme.primary,
+   651→                            modifier = Modifier.size(14.dp),
+   652→                        )
+   653→                        Spacer(Modifier.size(8.dp))
+   654→                        Text(
+   655→                            app.label,
+   656→                            style = MaterialTheme.typography.bodyMedium,
+   657→                            color = MaterialTheme.colorScheme.onPrimaryContainer,
+   658→                        )
+   659→                    }
+   660→                }
+   661→            }
+   662→        }
+   663→    }
+   664→}
+   665→
+   666→@Composable
+   667→private fun PermissionCard(
+   668→    title: String,
+   669→    desc: String,
+   670→    granted: Boolean,
+   671→    onGrant: () -> Unit,
+   672→) {
+   673→    Surface(
+   674→        modifier = Modifier.fillMaxWidth().padding(vertical = 4.dp),
+   675→        shape = MaterialTheme.shapes.medium,
+   676→        color = MaterialTheme.colorScheme.surface,
+   677→    ) {
+   678→        Row(
+   679→            modifier = Modifier.padding(12.dp),
+   680→            verticalAlignment = Alignment.CenterVertically,
+   681→        ) {
+   682→            Column(modifier = Modifier.weight(1f)) {
+   683→                Text(title,
+   684→                    style = MaterialTheme.typography.bodyLarge,
+   685→                    color = MaterialTheme.colorScheme.onSurface,
+   686→                    fontWeight = FontWeight.Medium)
+   687→                Text(desc,
+   688→                    style = MaterialTheme.typography.bodySmall,
+   689→                    color = MaterialTheme.colorScheme.onSurfaceVariant)
+   690→            }
+   691→            // v1.3.0-fix: color-coded status text — green for granted, red for not granted.
+   692→            // Was a single gold "Granted" / default "Grant" button; now shows the true state.
+   693→            if (granted) {
+   694→                Text("Granted",
+   695→                    style = MaterialTheme.typography.labelMedium,
+   696→                    color = Success,
+   697→                    fontWeight = FontWeight.SemiBold,
+   698→                    modifier = Modifier.padding(end = 8.dp))
+   699→            } else {
+   700→                Text("Not granted",
+   701→                    style = MaterialTheme.typography.labelMedium,
+   702→                    color = Danger,
+   703→                    fontWeight = FontWeight.SemiBold,
+   704→                    modifier = Modifier.padding(end = 8.dp))
+   705→                TextButton(onClick = onGrant) { Text("Enable in Settings") }
+   706→            }
+   707→        }
+   708→    }
+   709→}
+   710→
+   711→/**
+   712→ * v1.3.0-fix: dedicated permission card for POST_NOTIFICATIONS.
+   713→ *
+   714→ * - On Android 13+ (TIRAMISU), the first tap triggers the runtime permission
+   715→ *   dialog via [onRequestRuntime].
+   716→ * - If the permission has been permanently denied (shouldShowRationale returns
+   717→ *   false after a previous denial), or if we are on Android < 13 where there is
+   718→ *   no runtime permission, the button label switches to "Enable in Settings"
+   719→ *   and opens this app's notification settings via [onOpenSettings].
+   720→ * - The status text reflects the actual permission state (granted / not granted)
+   721→ *   and is re-evaluated by the BlockerViewModel on every ON_RESUME.
+   722→ */
+   723→@Composable
+   724→private fun NotificationPermissionCard(
+   725→    granted: Boolean,
+   726→    onRequestRuntime: () -> Unit,
+   727→    onOpenSettings: () -> Unit,
+   728→) {
+   729→    // v1.3.0-fix: try the runtime permission dialog first; the system silently
+   730→    // no-ops if the permission has been permanently denied. The user always has
+   731→    // a separate "Enable in Settings" button to open this app's notification
+   732→    // settings, where they can re-enable notifications even after a permanent
+   733→    // denial. We don't try to track "asked before" ourselves — Android's
+   734→    // shouldShowRequestPermissionRationale is the canonical signal and we let
+   735→    // the system dialog handle the user's response.
+   736→
+   737→    Surface(
+   738→        modifier = Modifier.fillMaxWidth().padding(vertical = 4.dp),
+   739→        shape = MaterialTheme.shapes.medium,
+   740→        color = MaterialTheme.colorScheme.surface,
+   741→    ) {
+   742→        Row(
+   743→            modifier = Modifier.padding(12.dp),
+   744→            verticalAlignment = Alignment.CenterVertically,
+   745→        ) {
+   746→            Column(modifier = Modifier.weight(1f)) {
+   747→                Text("Notifications permission",
+   748→                    style = MaterialTheme.typography.bodyLarge,
+   749→                    color = MaterialTheme.colorScheme.onSurface,
+   750→                    fontWeight = FontWeight.Medium)
+   751→                Text("Shows the blocker status notification",
+   752→                    style = MaterialTheme.typography.bodySmall,
+   753→                    color = MaterialTheme.colorScheme.onSurfaceVariant)
+   754→            }
+   755→            if (granted) {
+   756→                Text("Granted",
+   757→                    style = MaterialTheme.typography.labelMedium,
+   758→                    color = Success,
+   759→                    fontWeight = FontWeight.SemiBold,
+   760→                    modifier = Modifier.padding(end = 8.dp))
+   761→            } else {
+   762→                Text("Not granted",
+   763→                    style = MaterialTheme.typography.labelMedium,
+   764→                    color = Danger,
+   765→                    fontWeight = FontWeight.SemiBold,
+   766→                    modifier = Modifier.padding(end = 8.dp))
+   767→                // v1.3.0-fix: always offer the runtime Grant button on Android 13+
+   768→                // (the system silently no-ops if the permission was permanently
+   769→                // denied), and always offer the Settings fallback for that case.
+   770→                if (android.os.Build.VERSION.SDK_INT >= android.os.Build.VERSION_CODES.TIRAMISU) {
+   771→                    TextButton(onClick = onRequestRuntime) { Text("Grant") }
+   772→                }
+   773→                TextButton(onClick = onOpenSettings) { Text("Settings") }
+   774→            }
+   775→        }
+   776→    }
+   777→}
+   778→
+   779→@Composable
+   780→private fun BlockedAppRow(b: BlockedAppEntity, onUnblock: () -> Unit, strict: Boolean = false) {
+   781→    val ctx = LocalContext.current
+   782→    val now = System.currentTimeMillis()
+   783→    val isStrictActive = strict && b.focusMode && b.expiresAtMs > now
+   784→    // v1.2.2-fix: async icon load (was blocking PackageManager call in composition).
+   785→    val bmp by produceState<android.graphics.Bitmap?>(initialValue = null, b.packageName) {
+   786→        value = withContext(Dispatchers.IO) { AppIconCache.get(ctx).getBitmap(b.packageName) }
+   787→    }
+   788→    Surface(
+   789→        modifier = Modifier
+   790→            .fillMaxWidth()
+   791→            // v1.4.0: subtle gold border marks strict rows visually.
+   792→            .then(
+   793→                if (isStrictActive) Modifier.border(
+   794→                    1.dp,
+   795→                    MaterialTheme.colorScheme.primary.copy(alpha = 0.5f),
+   796→                    MaterialTheme.shapes.medium,
+   797→                ) else Modifier
+   798→            ),
+   799→        shape = MaterialTheme.shapes.medium,
+   800→        color = MaterialTheme.colorScheme.surface,
+   801→    ) {
+   802→        Row(modifier = Modifier.padding(12.dp), verticalAlignment = Alignment.CenterVertically) {
+   803→            if (bmp != null) {
+   804→                val bIcon = bmp!!
+   805→                androidx.compose.foundation.Image(
+   806→                    bitmap = bIcon.asImageBitmap(),
+   807→                    contentDescription = null,
+   808→                    modifier = Modifier.size(36.dp).clip(CircleShape),
+   809→                )
+   810→            } else {
+   811→                Box(modifier = Modifier.size(36.dp).clip(CircleShape)
+   812→                    .background(MaterialTheme.colorScheme.surfaceVariant))
+   813→            }
+   814→            Spacer(Modifier.size(10.dp))
+   815→            Column(modifier = Modifier.weight(1f)) {
+   816→                Text(b.label,
+   817→                    style = MaterialTheme.typography.bodyLarge,
+   818→                    color = MaterialTheme.colorScheme.onSurface)
+   819→                val remaining = (b.expiresAtMs - System.currentTimeMillis()).coerceAtLeast(0L)
+   820→                Text("Remaining: ${TimeFormat.durationHm(remaining)}",
+   821→                    style = MaterialTheme.typography.bodySmall,
+   822→                    color = MaterialTheme.colorScheme.onSurfaceVariant)
+   823→            }
+   824→            if (isStrictActive) {
+   825→                // v1.4.0 STRICT MODE: no Unblock control during an active
+   826→                // strict session — a lock icon communicates the state instead.
+   827→                Icon(
+   828→                    Icons.Outlined.Lock,
+   829→                    contentDescription = "Locked by Strict Mode",
+   830→                    tint = MaterialTheme.colorScheme.primary,
+   831→                    modifier = Modifier.padding(end = 8.dp).size(20.dp),
+   832→                )
+   833→            } else {
+   834→                TextButton(onClick = onUnblock) {
+   835→                    Text("Unblock")
+   836→                }
+   837→            }
+   838→        }
+   839→    }
+   840→}
+   841→
+   842→@Composable
+   843→private fun LimitRow(l: LaunchLimitEntity, onRemove: () -> Unit, onEdit: () -> Unit) {
+   844→    Surface(
+   845→        modifier = Modifier.fillMaxWidth().clickable { onEdit() },
+   846→        shape = MaterialTheme.shapes.medium,
+   847→        color = MaterialTheme.colorScheme.surface,
+   848→    ) {
+   849→        Row(modifier = Modifier.padding(12.dp), verticalAlignment = Alignment.CenterVertically) {
+   850→            Column(modifier = Modifier.weight(1f)) {
+   851→                Text(l.label,
+   852→                    style = MaterialTheme.typography.bodyLarge,
+   853→                    color = MaterialTheme.colorScheme.onSurface)
+   854→                Text("${l.limit} opens/day",
+   855→                    style = MaterialTheme.typography.bodySmall,
+   856→                    color = MaterialTheme.colorScheme.onSurfaceVariant)
+   857→            }
+   858→            IconButton(onClick = onRemove) {
+   859→                Icon(Icons.Outlined.Close, contentDescription = "Remove",
+   860→                    tint = MaterialTheme.colorScheme.onSurfaceVariant)
+   861→            }
+   862→        }
+   863→    }
+   864→}
+   865→
+   866→@Composable
+   867→private fun AppPickerRow(
+   868→    app: AppInfoEntity,
+   869→    selected: Boolean,
+   870→    onSelect: () -> Unit,
+   871→) {
+   872→    val ctx = LocalContext.current
+   873→    // v1.3.0-fix: load the app's original launcher icon via PackageManager / AppIconCache.
+   874→    // Loaded off the main thread to keep the picker scroll smooth even with hundreds of apps.
+   875→    val bmp by produceState<android.graphics.Bitmap?>(initialValue = null, app.packageName) {
+   876→        value = withContext(Dispatchers.IO) { AppIconCache.get(ctx).getBitmap(app.packageName) }
+   877→    }
+   878→    Row(
+   879→        modifier = Modifier
+   880→            .fillMaxWidth()
+   881→            .clickable { onSelect() }
+   882→            .padding(horizontal = 8.dp, vertical = 8.dp),
+   883→        verticalAlignment = Alignment.CenterVertically,
+   884→    ) {
+   885→        // App icon (36dp) on the left — placeholder if not yet loaded / unavailable.
+   886→        if (bmp != null) {
+   887→            Image(
+   888→                bitmap = bmp!!.asImageBitmap(),
+   889→                contentDescription = null,
+   890→                modifier = Modifier.size(36.dp).clip(RoundedCornerShape(8.dp)),
+   891→            )
+   892→        } else {
+   893→            Box(
+   894→                modifier = Modifier
+   895→                    .size(36.dp)
+   896→                    .clip(RoundedCornerShape(8.dp))
+   897→                    .background(MaterialTheme.colorScheme.surfaceVariant),
+   898→            )
+   899→        }
+   900→        Spacer(Modifier.size(10.dp))
+   901→        Text(
+   902→            app.label,
+   903→            style = MaterialTheme.typography.bodyMedium,
+   904→            color = MaterialTheme.colorScheme.onSurface,
+   905→            modifier = Modifier.weight(1f),
+   906→            maxLines = 1,
+   907→        )
+   908→        androidx.compose.material3.RadioButton(
+   909→            selected = selected,
+   910→            onClick = onSelect,
+   911→        )
+   912→    }
+   913→}
+   914→
+   915→@Composable
+   916→private fun AppPickerDialog(
+   917→    onDismiss: () -> Unit,
+   918→    onPick: (String, String, Int) -> Unit,
+   919→    listInstalled: suspend () -> List<AppInfoEntity>,
+   920→) {
+   921→    val scope = rememberCoroutineScope()
+   922→    var apps by remember { mutableStateOf<List<AppInfoEntity>?>(null) }  // null = loading, empty = no apps
+   923→    var query by remember { mutableStateOf("") }
+   924→    var selected by remember { mutableStateOf<AppInfoEntity?>(null) }
+   925→    var minutes by remember { mutableStateOf("25") }
+   926→
+   927→    LaunchedEffect(Unit) {
+   928→        apps = listInstalled()
+   929→    }
+   930→
+   931→    AlertDialog(
+   932→        onDismissRequest = onDismiss,
+   933→        confirmButton = {
+   934→            TextButton(onClick = {
+   935→                val s = selected
+   936→                val m = minutes.toIntOrNull() ?: 0
+   937→                if (s != null && m > 0) onPick(s.packageName, s.label, m)
+   938→            }) { Text("Block") }
+   939→        },
+   940→        dismissButton = { TextButton(onClick = onDismiss) { Text("Cancel") } },
+   941→        title = { Text("Choose app & duration") },
+   942→        text = {
+   943→            Column {
+   944→                OutlinedTextField(
+   945→                    value = query,
+   946→                    onValueChange = { query = it },
+   947→                    placeholder = { Text("Search apps") },
+   948→                    singleLine = true,
+   949→                    modifier = Modifier.fillMaxWidth(),
+   950→                )
+   951→                Spacer(Modifier.height(8.dp))
+   952→                Box(modifier = Modifier.height(280.dp)) {
+   953→                    when (val a = apps) {
+   954→                        null -> {
+   955→                            // Loading state — apps are being fetched from PackageManager.
+   956→                            Box(modifier = Modifier.fillMaxSize(),
+   957→                                contentAlignment = Alignment.Center) {
+   958→                                Text("Loading apps…",
+   959→                                    style = MaterialTheme.typography.bodyMedium,
+   960→                                    color = MaterialTheme.colorScheme.onSurfaceVariant)
+   961→                            }
+   962→                        }
+   963→                        else -> {
+   964→                            val filtered = a.filter {
+   965→                                it.label.contains(query, ignoreCase = true) ||
+   966→                                    it.packageName.contains(query, ignoreCase = true)
+   967→                            }
+   968→                            if (filtered.isEmpty()) {
+   969→                                // Empty state — either no installed apps at all, or
+   970→                                // the search query matched nothing.
+   971→                                Box(modifier = Modifier.fillMaxSize(),
+   972→                                    contentAlignment = Alignment.Center) {
+   973→                                    Text(
+   974→                                        if (a.isEmpty()) "No installed apps found."
+   975→                                        else "No apps match \"$query\".",
+   976→                                        style = MaterialTheme.typography.bodyMedium,
+   977→                                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+   978→                                        textAlign = TextAlign.Center,
+   979→                                    )
+   980→                                }
+   981→                            } else {
+   982→                                LazyColumn {
+   983→                                    items(filtered, key = { it.packageName }) { app ->
+   984→                                        AppPickerRow(
+   985→                                            app = app,
+   986→                                            selected = selected?.packageName == app.packageName,
+   987→                                            onSelect = { selected = app },
+   988→                                        )
+   989→                                    }
+   990→                                }
+   991→                            }
+   992→                        }
+   993→                    }
+   994→                }
+   995→                Spacer(Modifier.height(8.dp))
+   996→                OutlinedTextField(
+   997→                    value = minutes,
+   998→                    onValueChange = { minutes = it.filter(Char::isDigit) },
+   999→                    label = { Text("Duration (minutes)") },
+  1000→                    singleLine = true,
+  1001→                    modifier = Modifier.fillMaxWidth(),
+  1002→                )
+  1003→            }
+  1004→        }
+  1005→    )
+  1006→}
+  1007→
+  1008→@Composable
+  1009→private fun LimitEditDialog(
+  1010→    onDismiss: () -> Unit,
+  1011→    onConfirm: (String, String, Int) -> Unit,
+  1012→    listInstalled: suspend () -> List<AppInfoEntity>,
+  1013→) {
+  1014→    var apps by remember { mutableStateOf<List<AppInfoEntity>?>(null) }  // null = loading, empty = no apps
+  1015→    var query by remember { mutableStateOf("") }
+  1016→    var selected by remember { mutableStateOf<AppInfoEntity?>(null) }
+  1017→    var limit by remember { mutableStateOf("10") }
+  1018→
+  1019→    LaunchedEffect(Unit) { apps = listInstalled() }
+  1020→
+  1021→    AlertDialog(
+  1022→        onDismissRequest = onDismiss,
+  1023→        confirmButton = {
+  1024→            TextButton(onClick = {
+  1025→                val s = selected
+  1026→                val n = limit.toIntOrNull() ?: 0
+  1027→                if (s != null && n > 0) onConfirm(s.packageName, s.label, n)
+  1028→            }) { Text("Save") }
+  1029→        },
+  1030→        dismissButton = { TextButton(onClick = onDismiss) { Text("Cancel") } },
+  1031→        title = { Text("Daily open limit") },
+  1032→        text = {
+  1033→            Column {
+  1034→                OutlinedTextField(
+  1035→                    value = query,
+  1036→                    onValueChange = { query = it },
+  1037→                    placeholder = { Text("Search apps") },
+  1038→                    singleLine = true,
+  1039→                    modifier = Modifier.fillMaxWidth(),
+  1040→                )
+  1041→                Spacer(Modifier.height(8.dp))
+  1042→                Box(modifier = Modifier.height(280.dp)) {
+  1043→                    when (val a = apps) {
+  1044→                        null -> {
+  1045→                            Box(modifier = Modifier.fillMaxSize(),
+  1046→                                contentAlignment = Alignment.Center) {
+  1047→                                Text("Loading apps…",
+  1048→                                    style = MaterialTheme.typography.bodyMedium,
+  1049→                                    color = MaterialTheme.colorScheme.onSurfaceVariant)
+  1050→                            }
+  1051→                        }
+  1052→                        else -> {
+  1053→                            val filtered = a.filter {
+  1054→                                it.label.contains(query, ignoreCase = true) ||
+  1055→                                    it.packageName.contains(query, ignoreCase = true)
+  1056→                            }
+  1057→                            if (filtered.isEmpty()) {
+  1058→                                Box(modifier = Modifier.fillMaxSize(),
+  1059→                                    contentAlignment = Alignment.Center) {
+  1060→                                    Text(
+  1061→                                        if (a.isEmpty()) "No installed apps found."
+  1062→                                        else "No apps match \"$query\".",
+  1063→                                        style = MaterialTheme.typography.bodyMedium,
+  1064→                                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+  1065→                                        textAlign = TextAlign.Center,
+  1066→                                    )
+  1067→                                }
+  1068→                            } else {
+  1069→                                LazyColumn {
+  1070→                                    items(filtered, key = { it.packageName }) { app ->
+  1071→                                        AppPickerRow(
+  1072→                                            app = app,
+  1073→                                            selected = selected?.packageName == app.packageName,
+  1074→                                            onSelect = { selected = app },
+  1075→                                        )
+  1076→                                    }
+  1077→                                }
+  1078→                            }
+  1079→                        }
+  1080→                    }
+  1081→                }
+  1082→                Spacer(Modifier.height(8.dp))
+  1083→                OutlinedTextField(
+  1084→                    value = limit,
+  1085→                    onValueChange = { limit = it.filter(Char::isDigit) },
+  1086→                    label = { Text("Opens per day") },
+  1087→                    singleLine = true,
+  1088→                    modifier = Modifier.fillMaxWidth(),
+  1089→                )
+  1090→            }
+  1091→        }
+  1092→    )
+  1093→}
+  1094→
