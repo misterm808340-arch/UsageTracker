@@ -82,7 +82,7 @@ class OverviewViewModel(
                 val incl = includeSystem.value
 
                 // 1. Installed apps (throttled inside the repo) + ONE today sync.
-                usageRepo.refreshInstalledApps(incl)
+                usageRepo.refreshInstalledApps()
                 val (ranking, hourly) = usageRepo.todayOverview(incl)
 
                 // 2. 7/30-day per-day totals from persisted aggregates (no event query).

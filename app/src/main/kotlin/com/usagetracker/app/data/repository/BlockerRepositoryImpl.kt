@@ -94,6 +94,15 @@ class BlockerRepositoryImpl(
 
     suspend fun expireDue() = db.blockedAppDao().deleteExpired(System.currentTimeMillis())
 
+    /**
+     * v1.4.1: remove every active block (normal AND strict). Used by
+     * Settings → "Delete all data", where the user explicitly asked for a
+     * full wipe — the strict refusal must not stand in the way there.
+     */
+    suspend fun clearBlocks() {
+        db.blockedAppDao().clear()
+    }
+
     suspend fun setLimit(packageName: String, label: String, limit: Int, enabled: Boolean) {
         db.launchLimitDao().upsert(
             LaunchLimitEntity(

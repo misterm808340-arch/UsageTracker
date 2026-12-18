@@ -102,6 +102,32 @@ object UsageAggregator {
         }
     }
 
+    /**
+     * v1.4.1-fix: build [DailyUsageEntity] rows for [day] from the FULL set of
+     * persisted session rows for that day (not just the buckets of the current
+     * sync window). Rebuilding from the sessions table keeps the daily table
+     * consistent no matter which window range the last sync covered — the old
+     * approach could overwrite a day's totals with a partial-window subset
+     * (e.g. the periodic worker's rolling 24 h window).
+     */
+    fun dailyEntitiesFromSessions(
+        sessions: List<UsageSessionEntity>,
+        day: Int,
+        now: Long,
+    ): List<DailyUsageEntity> {
+        val byPkg = sessions.groupBy { it.packageName }
+        return byPkg.entries.map { (pkg, list) ->
+            DailyUsageEntity(
+                epochDay = day,
+                packageName = pkg,
+                totalDurationMs = list.sumOf { it.durationMs },
+                sessionCount = list.size,
+                openCount = list.size,
+                updatedAtMs = now,
+            )
+        }
+    }
+
     /** Daily aggregates from session entities. */
     fun dailyFromSessions(sessions: List<UsageSessionEntity>): List<DailyUsage> =
         sessions.groupBy { it.epochDay }

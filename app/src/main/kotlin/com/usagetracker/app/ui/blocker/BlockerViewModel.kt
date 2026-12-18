@@ -154,8 +154,16 @@ class BlockerViewModel(
         viewModelScope.launch { blockerRepo.removeLimit(pkg) }
     }
 
-    suspend fun listInstalledForPicker(includeSystem: Boolean): List<AppInfoEntity> {
-        usageRepo.refreshInstalledApps(includeSystem)
+    /**
+     * v1.4.1-fix: the picker now FORCE-refreshes the installed-app table
+     * (bypassing the 5-minute throttle) and the table always contains ALL
+     * apps (system + user) — see UsageRepositoryImpl.refreshInstalledApps.
+     * Previously the throttle could return a stale table that had been wiped
+     * of system apps by an earlier Overview/Apps refresh, so the picker showed
+     * only a subset of installed apps.
+     */
+    suspend fun listInstalledForPicker(): List<AppInfoEntity> {
+        usageRepo.refreshInstalledApps(force = true)
         // Direct DAO one-shot:
         return com.usagetracker.app.data.local.UsageDatabase.get(getApplication()).appInfoDao().getAll()
     }

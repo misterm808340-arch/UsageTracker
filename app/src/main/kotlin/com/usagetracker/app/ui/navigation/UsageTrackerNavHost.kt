@@ -212,7 +212,7 @@ fun UsageTrackerNavHost(factory: AppViewModelFactory) {
                     // previous v1.2.4 behavior was to show all apps because the
                     // refreshInstalledApps parameter was hardcoded to true. Restoring
                     // that behavior so users can block any installed app.
-                    onListInstalled = { vm.listInstalledForPicker(true) },
+                    onListInstalled = { vm.listInstalledForPicker() },
                     onResume = vm::refreshPermissions,
                     onSetStrictMode = vm::setStrictMode,
                 )

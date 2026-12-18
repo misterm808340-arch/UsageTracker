@@ -44,16 +44,26 @@ class UsageRepositoryImpl(
     private var lastInstalledScanMs = 0L
     private var lastSyncRangeKey: Pair<Long, Long> = Pair(0L, 0L)
 
-    /** Throttled: full PackageManager scan at most once every 5 minutes. */
-    suspend fun refreshInstalledApps(includeSystem: Boolean) = withContext(Dispatchers.IO) {
+    /**
+     * Throttled: full PackageManager scan at most once every 5 minutes.
+     *
+     * v1.4.1-fix — THE BLOCKER PICKER BUG: this method used to accept an
+     * includeSystem parameter and stored only the requested subset into the
+     * app_info table (deleteMissing wiped the rest). Any screen that refreshed
+     * with includeSystem=false (Overview, Apps) removed every system app row;
+     * the blocker picker then read the table within the throttle window and
+     * saw only user apps. The table now ALWAYS stores the complete installed
+     * app list (system + user); screens that hide system apps filter at
+     * display time via the isSystem flag / SystemPackageFilter.
+     *
+     * [force] bypasses the throttle — used by the blocker picker so a freshly
+     * installed app is immediately selectable.
+     */
+    suspend fun refreshInstalledApps(force: Boolean = false) = withContext(Dispatchers.IO) {
         val now = System.currentTimeMillis()
-        if (now - lastInstalledScanMs < INSTALLED_SCAN_THROTTLE_MS) return@withContext
+        if (!force && now - lastInstalledScanMs < INSTALLED_SCAN_THROTTLE_MS) return@withContext
         lastInstalledScanMs = now
-        // v1.3.0-fix: respect the includeSystem parameter (was hardcoded to true,
-        // which persisted system apps into the app_info table regardless of the
-        // user's "Show system apps" setting — so the blocker picker always showed
-        // system apps). The DAO is upserted with whatever the caller asked for.
-        val list = installedApps.listInstalled(includeSystem = includeSystem)
+        val list = installedApps.listInstalled()
         val entities = list.map { installedApps.toEntity(it, now) }
         db.appInfoDao().upsert(entities)
         db.appInfoDao().deleteMissing(list.map { it.packageName })
@@ -73,6 +83,11 @@ class UsageRepositoryImpl(
      * Pull fresh events from [android.app.usage.UsageStatsManager] for the requested
      * range, run SessionDetector, persist sessions, recompute daily aggregates.
      * Runs entirely on IO; guarded by a mutex so parallel callers don't duplicate work.
+     *
+     * v1.4.1-fix: daily rows for each touched day are now REBUILT from the full
+     * set of persisted session rows for that day, instead of only the buckets
+     * produced by this sync window. The old approach let the periodic worker's
+     * rolling 24 h window overwrite a day's totals with a partial subset.
      */
     suspend fun syncRange(startMs: Long, endMs: Long): List<UsageBucket> = withContext(Dispatchers.IO) {
         syncMutex.withLock {
@@ -89,14 +104,15 @@ class UsageRepositoryImpl(
             if (buckets.isNotEmpty()) {
                 val sessionEntities = UsageAggregator.toSessionEntities(buckets)
                 db.usageSessionDao().insertAll(sessionEntities)
-                // Rebuild touched days — group once (O(N)), then aggregate per day.
+                // Rebuild touched days from the sessions TABLE — group once (O(N)),
+                // then rebuild each day's daily rows from ALL its persisted sessions.
                 val tz = java.util.TimeZone.getDefault()
                 val byDay: Map<Int, List<UsageBucket>> =
                     buckets.groupBy { EpochDay.fromEpochMs(it.startTimeMs, tz) }
                 val touchedDays = byDay.keys
                 for (day in touchedDays) {
-                    val dayBuckets = byDay.getValue(day)
-                    val dailyEntities = UsageAggregator.toDailyEntities(dayBuckets, day, now)
+                    val daySessions = db.usageSessionDao().forDay(day)
+                    val dailyEntities = UsageAggregator.dailyEntitiesFromSessions(daySessions, day, now)
                     db.dailyUsageDao().upsertAll(dailyEntities)
                 }
             }

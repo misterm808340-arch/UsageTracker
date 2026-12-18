@@ -8,6 +8,19 @@ import com.usagetracker.app.data.local.entity.AppInfoEntity
 
 /**
  * Wraps [PackageManager] for enumerating installed apps.
+ *
+ * v1.4.1-fix: ALWAYS returns the complete installed app list (system + user).
+ * The old includeSystem flag filtered system apps out at the data-source
+ * level, and the result was persisted via deleteMissing — so a single
+ * refresh with includeSystem=false wiped every system app from the app_info
+ * table and the blocker picker showed only user apps. Display-time filtering
+ * (Settings → "Show system apps") is handled by the UI / SystemPackageFilter
+ * via the isSystem flag on each row.
+ *
+ * Package visibility on Android 11+ is governed by the <queries> declaration
+ * in the manifest (MAIN/LAUNCHER), so every user-visible launcher app is
+ * included.
+ *
  * INFERRED — NOT VERIFIED.
  */
 class InstalledAppsDataSource(private val context: Context) {
@@ -24,7 +37,7 @@ class InstalledAppsDataSource(private val context: Context) {
         val lastUpdateTimeMs: Long,
     )
 
-    fun listInstalled(includeSystem: Boolean = false): List<InstalledApp> {
+    fun listInstalled(): List<InstalledApp> {
         val flags = PackageManager.GET_META_DATA
         val infos = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
             pm.getInstalledApplications(PackageManager.ApplicationInfoFlags.of(flags.toLong()))
@@ -33,7 +46,6 @@ class InstalledAppsDataSource(private val context: Context) {
         }
         return infos.mapNotNull { ai ->
             val isSystem = (ai.flags and ApplicationInfo.FLAG_SYSTEM) != 0
-            if (isSystem && !includeSystem && !isSystemLauncher(ai)) return@mapNotNull null
             if (ai.packageName == context.packageName) return@mapNotNull null
             val label = try { pm.getApplicationLabel(ai).toString() } catch (t: Throwable) { ai.packageName }
             val pInfo = try {
@@ -56,19 +68,6 @@ class InstalledAppsDataSource(private val context: Context) {
                 lastUpdateTimeMs = pInfo?.lastUpdateTime ?: 0L,
             )
         }.distinctBy { it.packageName }
-    }
-
-    private fun isSystemLauncher(ai: ApplicationInfo): Boolean {
-        val launchers = try {
-            pm.getPreferredActivities(
-                java.util.ArrayList(),
-                java.util.ArrayList(),
-                null
-            )
-            // Cheap heuristic: treat any system app whose package contains "launcher" as visible.
-            false
-        } catch (t: Throwable) { false }
-        return false
     }
 
     fun toEntity(app: InstalledApp, now: Long): AppInfoEntity = AppInfoEntity(

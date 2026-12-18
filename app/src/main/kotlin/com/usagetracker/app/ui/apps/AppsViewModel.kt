@@ -88,7 +88,7 @@ class AppsViewModel(
             }
             try {
                 val incl = includeSystem.value
-                usageRepo.refreshInstalledApps(incl)
+                usageRepo.refreshInstalledApps()
                 val now = System.currentTimeMillis()
                 val start: Long
                 val end: Long = now

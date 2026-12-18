@@ -100,10 +100,11 @@ class SettingsViewModel(
     fun deleteAllData() {
         viewModelScope.launch {
             usageRepo.clearAll()
-            // Also clear blocker state
-            for (b in blockerRepo.observeBlocked().let { /* one-shot */ emptyList<com.usagetracker.app.data.local.entity.BlockedAppEntity>() }) {
-                blockerRepo.unblock(b.packageName)
-            }
+            // v1.4.1-fix: the old loop iterated a hardcoded emptyList() — a no-op
+            // stub, so "Delete all data" never cleared active blocks. clearBlocks()
+            // removes every blocked_apps row (including strict sessions; the user
+            // explicitly asked to delete all data).
+            blockerRepo.clearBlocks()
             _state.value = _state.value.copy(toast = "All data deleted")
         }
     }
