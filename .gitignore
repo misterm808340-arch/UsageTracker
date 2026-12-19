@@ -75,3 +75,8 @@ lint/tmp/
 
 # Gradle wrapper jar (regenerated on first sync)
 gradle/wrapper/gradle-wrapper.jar
+
+# Secrets & local-only files (never publish)
+.env
+tool-results/
+download/play-console-upload/
