@@ -9,7 +9,7 @@ was resumed, so idle time was counted as usage.
 
 Fix — sessions are now **screen-aware** and count screen-on time per app:
 
-- `SCREEN_NON_INTERACTIVE` / `KEYGUARD_SHOWN` (event codes 15 / 17) close the
+- `SCREEN_NON_INTERACTIVE` / `KEYGUARD_SHOWN` (event codes 16 / 17) close the
   current counted session immediately.
 - `SCREEN_INTERACTIVE` / `KEYGUARD_HIDDEN` (codes 15 / 18) re-open
   the same app's session when the screen comes back on and no other app was
