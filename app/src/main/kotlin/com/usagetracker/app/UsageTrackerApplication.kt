@@ -17,6 +17,7 @@ import com.usagetracker.app.data.repository.BlockerRepositoryImpl
 import com.usagetracker.app.data.repository.SettingsRepositoryImpl
 import com.usagetracker.app.data.repository.UsageRepositoryImpl
 import com.usagetracker.app.data.datastore.SettingsDataStore
+import com.usagetracker.app.data.datastore.UsageSyncStateStore
 import com.usagetracker.app.ads.AdMob
 import com.usagetracker.app.di.AppViewModelFactory
 import com.usagetracker.app.work.UsageSyncWorker
@@ -45,7 +46,7 @@ class UsageTrackerApplication : Application(), Configuration.Provider {
         db = UsageDatabase.get(this)
         usageStats = UsageStatsDataSource(this)
         installedApps = InstalledAppsDataSource(this)
-        usageRepo = UsageRepositoryImpl(this, db, usageStats, installedApps)
+        usageRepo = UsageRepositoryImpl(this, db, usageStats, installedApps, UsageSyncStateStore(this))
         blockerRepo = BlockerRepositoryImpl(this, db)
         val settingsStore = SettingsDataStore(this)
         settingsRepo = SettingsRepositoryImpl(this, settingsStore, usageStats)
@@ -58,9 +59,14 @@ class UsageTrackerApplication : Application(), Configuration.Provider {
         // AdMob: initialize on a background thread (the SDK helper handles threading).
         AdMob.initialize(this)
 
-        // Schedule periodic usage sync (every ~6 hours)
+        // Schedule periodic usage sync.
+        // v1.4.2-fix: every 15 MINUTES (was 6 h). Android's usage-event ring
+        // buffer evicts old events; with 6 h gaps the morning was gone before
+        // the sync ran and daily totals collapsed. 15 min is WorkManager's
+        // minimum periodic interval. UPDATE (not KEEP) so an upgrade from the
+        // old 6 h schedule actually adopts the new interval.
         WorkManager.initialize(this, workManagerConfiguration)
-        val syncReq = PeriodicWorkRequestBuilder<UsageSyncWorker>(6, TimeUnit.HOURS)
+        val syncReq = PeriodicWorkRequestBuilder<UsageSyncWorker>(15, TimeUnit.MINUTES)
             .setConstraints(
                 androidx.work.Constraints.Builder()
                     .setRequiresBatteryNotLow(true)
@@ -69,7 +75,7 @@ class UsageTrackerApplication : Application(), Configuration.Provider {
             .build()
         WorkManager.getInstance(this).enqueueUniquePeriodicWork(
             UsageSyncWorker.WORK_NAME,
-            ExistingPeriodicWorkPolicy.KEEP,
+            ExistingPeriodicWorkPolicy.UPDATE,
             syncReq
         )
     }

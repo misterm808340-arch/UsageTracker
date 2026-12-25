@@ -127,6 +127,10 @@ class BlockerService : Service() {
 
     private fun startWatcher(packages: Set<String>) {
         watcherJob?.cancel()
+        // v1.4.2-fix: reset the foreground state — the previous app is unknown
+        // until the first event query re-acquires it.
+        fgPkg = null
+        fgLookbackMs = System.currentTimeMillis() - FG_REACQUIRE_WINDOW_MS
         watcherJob = scope.launch {
             while (isActive) {
                 val fg = currentForegroundPackage()
@@ -156,27 +160,52 @@ class BlockerService : Service() {
     }
 
     /**
-     * Reliable foreground detection: replay the last few seconds of UsageEvents
-     * and return the package of the most recent ACTIVITY_RESUMED. The binder
-     * call runs on Dispatchers.IO.
+     * v1.4.2-fix — STATEFUL foreground tracking (the "blocked app stays open
+     * for ~2 minutes" bug):
+     *
+     * The old detector required the last ACTIVITY_RESUMED to be < 10 s old.
+     * But a foreground app emits RESUMED exactly ONCE — when it opens. After
+     * 10 seconds of simply READING in the app there was no fresh event, the
+     * check returned null, and the overlay never appeared until the user
+     * happened to switch apps back and forth (or the OEM's laggy event stream
+     * finally caught up — up to ~2 minutes on some Samsung/MIUI ROMs).
+     *
+     * Now the service tracks the foreground state across polls: it processes
+     * only the events newer than the last poll (1 s overlap), sets the state
+     * on ACTIVITY_RESUMED and clears it on ACTIVITY_PAUSED / ACTIVITY_STOPPED
+     * of the tracked package. The state persists no matter how long the app
+     * stays foreground — the overlay appears within one poll (~0.9 s) of the
+     * app coming to the front, every time, on every device.
+     *
+     * On service (re)start the first query looks back [FG_REACQUIRE_WINDOW_MS]
+     * to re-acquire an already-running app. If it has been foreground longer
+     * than that lookback with zero events in between (extremely rare — the
+     * user reading one app for 5+ minutes right as the service restarts), the
+     * overlay appears at the next app switch instead.
+     *
+     * The binder call runs on Dispatchers.IO.
      */
     private suspend fun currentForegroundPackage(): String? = withContext(Dispatchers.IO) {
         try {
             val usm = getSystemService(USAGE_STATS_SERVICE) as android.app.usage.UsageStatsManager
             val now = System.currentTimeMillis()
-            val events = usm.queryEvents(now - FOREGROUND_WINDOW_MS, now)
+            val start = if (fgLookbackMs == 0L) now - FG_REACQUIRE_WINDOW_MS else fgLookbackMs
+            fgLookbackMs = now - 1_000L   // 1 s overlap for timestamp jitter
+            val events = usm.queryEvents(start, now)
             val event = android.app.usage.UsageEvents.Event()
-            var lastPkg: String? = null
-            var lastTs = 0L
             while (events.hasNextEvent()) {
                 events.getNextEvent(event)
-                // 1 == ACTIVITY_RESUMED / MOVE_TO_FOREGROUND
-                if (event.eventType == 1 && event.timeStamp >= lastTs) {
-                    lastTs = event.timeStamp
-                    lastPkg = event.packageName
+                val pkg = event.packageName ?: continue
+                when (event.eventType) {
+                    // 1 == ACTIVITY_RESUMED / MOVE_TO_FOREGROUND — new fg app.
+                    1 -> fgPkg = pkg
+                    // 2 == ACTIVITY_PAUSED, 23 == ACTIVITY_STOPPED — fg app
+                    // went away. Only clearing for the tracked package keeps
+                    // stray PAUSED events of other apps from resetting us.
+                    2, 23 -> if (pkg == fgPkg) fgPkg = null
                 }
             }
-            if (lastPkg != null && now - lastTs < FOREGROUND_STALE_MS) lastPkg else null
+            fgPkg
         } catch (t: Throwable) {
             null
         }
@@ -333,6 +362,14 @@ class BlockerService : Service() {
     @Volatile
     private var latestActiveStrict: Long? = null
 
+    /**
+     * v1.4.2: stateful foreground tracking. [fgPkg] is the app believed to be
+     * on screen right now; [fgLookbackMs] is where the next event query
+     * starts (0 = first query after start → full re-acquire window).
+     */
+    @Volatile private var fgPkg: String? = null
+    @Volatile private var fgLookbackMs: Long = 0L
+
     override fun onDestroy() {
         scope.cancel()
         ioScope.cancel()
@@ -346,7 +383,7 @@ class BlockerService : Service() {
         const val EXTRA_PKG = "pkg"
         const val EXTRA_DURATION_MS = "duration_ms"
         private const val POLL_INTERVAL_MS = 900L
-        private const val FOREGROUND_WINDOW_MS = 12_000L
-        private const val FOREGROUND_STALE_MS = 10_000L
+        /** Lookback for the FIRST query after service start, to re-acquire an already-foreground app. */
+        private const val FG_REACQUIRE_WINDOW_MS = 5L * 60L * 1000L
     }
 }

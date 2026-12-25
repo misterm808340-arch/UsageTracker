@@ -3,6 +3,7 @@ package com.usagetracker.app.data.repository
 import android.content.Context
 import com.usagetracker.app.data.datasource.InstalledAppsDataSource
 import com.usagetracker.app.data.datasource.UsageStatsDataSource
+import com.usagetracker.app.data.datastore.UsageSyncStateStore
 import com.usagetracker.app.data.local.UsageDatabase
 import com.usagetracker.app.data.local.entity.AppInfoEntity
 import com.usagetracker.app.data.local.entity.DailyUsageEntity
@@ -38,11 +39,12 @@ class UsageRepositoryImpl(
     private val db: UsageDatabase,
     private val usageStats: UsageStatsDataSource,
     private val installedApps: InstalledAppsDataSource,
+    private val syncState: UsageSyncStateStore,
 ) {
 
     private val syncMutex = Mutex()
     private var lastInstalledScanMs = 0L
-    private var lastSyncRangeKey: Pair<Long, Long> = Pair(0L, 0L)
+    @Volatile private var lastIncrementalAtMs = 0L
 
     /**
      * Throttled: full PackageManager scan at most once every 5 minutes.
@@ -80,61 +82,191 @@ class UsageRepositoryImpl(
     fun observeApps(): Flow<List<AppInfoEntity>> = db.appInfoDao().observeAll()
 
     /**
-     * Pull fresh events from [android.app.usage.UsageStatsManager] for the requested
-     * range, run SessionDetector, persist sessions, recompute daily aggregates.
-     * Runs entirely on IO; guarded by a mutex so parallel callers don't duplicate work.
+     * Pull fresh events from [android.app.usage.UsageStatsManager], run the
+     * session detector, persist sessions, recompute daily aggregates.
+     * Runs entirely on IO; guarded by a mutex so parallel callers don't
+     * duplicate work.
      *
-     * v1.4.1-fix: daily rows for each touched day are now REBUILT from the full
-     * set of persisted session rows for that day, instead of only the buckets
-     * produced by this sync window. The old approach let the periodic worker's
-     * rolling 24 h window overwrite a day's totals with a partial subset.
+     * v1.4.2-fix — INCREMENTAL SYNC (the "4 hours used, 1 hour shown" bug):
+     *
+     * The old sync was stateless — every pass re-derived the requested range
+     * from whatever events the UsageStatsManager ring buffer still held. The
+     * buffer evicts old events (much faster since v1.4.1 added screen/keyguard
+     * events), so a late-day sync lost the morning, and an ongoing session
+     * whose opening RESUMED had been evicted never continued — the Overview
+     * showed 1 h for a 4 h day.
+     *
+     * Now:
+     *   - "fresh" requests (end ≈ now) process only NEW events since the last
+     *     sync, seeding the detector with the previously open session and
+     *     saving its new state in [UsageSyncStateStore]; the trailing open
+     *     bucket is REPLACEd (same primary key) on every sync, so long
+     *     sessions accumulate correctly.
+     *   - historical requests (end well before now) only process what the
+     *     incremental state doesn't already cover — use [backfillHistory].
+     *   - daily rows for each touched day are REBUILT from the full set of
+     *     persisted session rows for that day (v1.4.1 fix, kept).
      */
     suspend fun syncRange(startMs: Long, endMs: Long): List<UsageBucket> = withContext(Dispatchers.IO) {
         syncMutex.withLock {
-            // Skip if an identical range was synced in the last few seconds.
             val now = System.currentTimeMillis()
-            val key = Pair(startMs, endMs)
-            if (key == lastSyncRangeKey && now - endMs < SYNC_DEDUPE_WINDOW_MS) {
-                return@withLock emptyList()
+            val state = syncState.load()
+            if (state == null || endMs >= now - FRESH_WINDOW_MS) {
+                syncFreshOrIncrementalLocked(startMs, endMs, state, now)
+            } else {
+                syncHistoryLocked(startMs, endMs, state)
             }
-            lastSyncRangeKey = key
-
-            val events = usageStats.queryEvents(startMs, endMs)
-            val buckets = SessionDetector.detect(events, startMs, endMs)
-            if (buckets.isNotEmpty()) {
-                val sessionEntities = UsageAggregator.toSessionEntities(buckets)
-                db.usageSessionDao().insertAll(sessionEntities)
-                // Rebuild touched days from the sessions TABLE — group once (O(N)),
-                // then rebuild each day's daily rows from ALL its persisted sessions.
-                val tz = java.util.TimeZone.getDefault()
-                val byDay: Map<Int, List<UsageBucket>> =
-                    buckets.groupBy { EpochDay.fromEpochMs(it.startTimeMs, tz) }
-                val touchedDays = byDay.keys
-                for (day in touchedDays) {
-                    val daySessions = db.usageSessionDao().forDay(day)
-                    val dailyEntities = UsageAggregator.dailyEntitiesFromSessions(daySessions, day, now)
-                    db.dailyUsageDao().upsertAll(dailyEntities)
-                }
-            }
-            buckets
         }
     }
 
     /**
-     * One sync for "today so far" that returns BOTH the app ranking and the hourly
-     * histogram — the old code synced the same range twice per refresh.
+     * Explicit one-time backfill of a historical range (e.g. the 7/30-day
+     * views on a fresh install). Processes only what the incremental state
+     * doesn't already cover, so it never double-counts.
+     */
+    suspend fun backfillHistory(rangeStartMs: Long): Unit = withContext(Dispatchers.IO) {
+        syncMutex.withLock {
+            val now = System.currentTimeMillis()
+            val state = syncState.load()
+            if (state != null) {
+                val effectiveEnd = state.stateBeginMs - 1
+                if (effectiveEnd <= rangeStartMs) return@withLock
+                val events = usageStats.queryEvents(rangeStartMs, effectiveEnd)
+                val result = SessionDetector.detectWithState(events, rangeStartMs, effectiveEnd, null, -1L)
+                persistBuckets(result.buckets)
+            } else {
+                // No state yet — this backfill becomes the first sync: detect
+                // everything up to now and adopt the resulting state.
+                val events = usageStats.queryEvents(rangeStartMs, now)
+                val result = SessionDetector.detectWithState(events, rangeStartMs, now, null, -1L)
+                persistBuckets(result.buckets)
+                syncState.save(
+                    UsageSyncStateStore.SyncState(
+                        stateBeginMs = rangeStartMs,
+                        lastEventTsMs = maxOf(events.maxOfOrNull { it.timestampMs } ?: rangeStartMs, rangeStartMs),
+                        openPkg = result.openPkg,
+                        openStartMs = result.openStartMs,
+                    )
+                )
+            }
+        }
+    }
+
+    private suspend fun syncFreshOrIncrementalLocked(
+        startMs: Long,
+        endMs: Long,
+        state: UsageSyncStateStore.SyncState?,
+        now: Long,
+    ): List<UsageBucket> {
+        // Rapid repeated calls (Overview + hourly histogram refresh together)
+        // don't need a second pass within a couple of seconds.
+        if (state != null && now - lastIncrementalAtMs < 2_000L) return emptyList()
+        lastIncrementalAtMs = now
+        return if (state == null) {
+            // First sync ever (or first after a data wipe): full-window detect,
+            // then adopt the resulting state for future incremental syncs.
+            val events = usageStats.queryEvents(startMs, endMs)
+            val result = SessionDetector.detectWithState(events, startMs, endMs, null, -1L)
+            persistBuckets(result.buckets)
+            syncState.save(
+                UsageSyncStateStore.SyncState(
+                    stateBeginMs = startMs,
+                    lastEventTsMs = maxOf(events.maxOfOrNull { it.timestampMs } ?: startMs, startMs),
+                    openPkg = result.openPkg,
+                    openStartMs = result.openStartMs,
+                )
+            )
+            result.buckets
+        } else {
+            // Incremental: only events newer than the last processed one, with
+            // a small overlap for timestamp jitter. The seed stitches the
+            // previously open session into this window.
+            val begin = (state.lastEventTsMs - SYNC_OVERLAP_MS).coerceAtLeast(state.stateBeginMs - SYNC_OVERLAP_MS)
+            val events = usageStats.queryEvents(begin, endMs)
+            val result = SessionDetector.detectWithState(events, begin, endMs, state.openPkg, state.openStartMs)
+            persistBuckets(result.buckets)
+            val maxTs = events.maxOfOrNull { it.timestampMs }
+            syncState.save(
+                UsageSyncStateStore.SyncState(
+                    stateBeginMs = state.stateBeginMs,
+                    lastEventTsMs = maxOf(state.lastEventTsMs, maxTs ?: state.lastEventTsMs),
+                    openPkg = result.openPkg,
+                    openStartMs = result.openStartMs,
+                )
+            )
+            result.buckets
+        }
+    }
+
+    /** Historical (not "now") request — only what the state doesn't cover. */
+    private suspend fun syncHistoryLocked(
+        startMs: Long,
+        endMs: Long,
+        state: UsageSyncStateStore.SyncState,
+    ): List<UsageBucket> {
+        val effectiveEnd = minOf(endMs, state.stateBeginMs - 1)
+        if (effectiveEnd <= startMs) return emptyList()
+        val events = usageStats.queryEvents(startMs, effectiveEnd)
+        val result = SessionDetector.detectWithState(events, startMs, effectiveEnd, null, -1L)
+        persistBuckets(result.buckets)
+        return result.buckets
+    }
+
+    /**
+     * Persist buckets and rebuild each touched day's daily rows from the full
+     * sessions TABLE (not just this window's buckets).
+     */
+    private suspend fun persistBuckets(buckets: List<UsageBucket>) {
+        if (buckets.isEmpty()) return
+        db.usageSessionDao().insertAll(UsageAggregator.toSessionEntities(buckets))
+        val tz = java.util.TimeZone.getDefault()
+        val byDay: Map<Int, List<UsageBucket>> =
+            buckets.groupBy { EpochDay.fromEpochMs(it.startTimeMs, tz) }
+        val now = System.currentTimeMillis()
+        for (day in byDay.keys) {
+            val daySessions = db.usageSessionDao().forDay(day)
+            val dailyEntities = UsageAggregator.dailyEntitiesFromSessions(daySessions, day, now)
+            db.dailyUsageDao().upsertAll(dailyEntities)
+        }
+    }
+
+    /**
+     * One sync for "today so far" that returns BOTH the app ranking and the
+     * hourly histogram.
+     *
+     * v1.4.2-fix: both are now aggregated from the PERSISTED SESSIONS TABLE
+     * for today, not from this sync's returned buckets. The ring buffer only
+     * holds the recent event tail, so bucket-based totals dropped hours of
+     * already-persisted usage. The table is the single source of truth.
      */
     suspend fun todayOverview(includeSystem: Boolean): Pair<AppRanking, List<HourlyUsage>> =
         withContext(Dispatchers.IO) {
             val tz = java.util.TimeZone.getDefault()
             val dayStart = DaySlice.startOfDay(System.currentTimeMillis(), tz)
-            val dayEnd = System.currentTimeMillis()
-            val buckets = syncRange(dayStart, dayEnd)
-            val filtered = filterBuckets(buckets, includeSystem)
+            syncRange(dayStart, System.currentTimeMillis())
+            val day = EpochDay.today(tz)
+            val sessions = db.usageSessionDao().forDay(day)
             val labels = appLabels()
             val sys = appSystemFlags()
-            val ranking = UsageAggregator.aggregateAppUsage(filtered, labels, sys, dayStart, dayEnd)
-            val hourly = UsageAggregator.hourlyHistogram(filtered, EpochDay.today(tz))
+            val items = sessions.groupBy { it.packageName }.map { (pkg, list) ->
+                AppUsageInfo(
+                    packageName = pkg,
+                    label = labels[pkg] ?: pkg,
+                    totalDurationMs = list.sumOf { it.durationMs },
+                    sessionCount = list.size,
+                    openCount = list.size,
+                    firstUsedMs = list.minOfOrNull { it.startTimeMs },
+                    lastUsedMs = list.maxOfOrNull { it.endTimeMs },
+                    isSystem = sys[pkg] ?: false,
+                )
+            }.filter {
+                SystemPackageFilter.isUserFacing(it.packageName, it.isSystem, includeSystem)
+            }.sortedByDescending { it.totalDurationMs }
+            val ranking = AppRanking(items, items.sumOf { it.totalDurationMs }, dayStart, System.currentTimeMillis())
+            val hourly = UsageAggregator.hourlyHistogram(
+                sessions.map { UsageBucket(it.packageName, it.startTimeMs, it.endTimeMs) },
+                day,
+            )
             Pair(ranking, hourly)
         }
 
@@ -179,13 +311,17 @@ class UsageRepositoryImpl(
             AppRanking(items, items.sumOf { it.totalDurationMs }, startMs, endMs)
         }
 
+    /** v1.4.2-fix: hourly histogram from the persisted sessions table, not the sync window. */
     suspend fun hourlyForToday(): List<HourlyUsage> {
         val tz = java.util.TimeZone.getDefault()
         val day = EpochDay.today(tz)
         val dayStart = EpochDay.toEpochMs(day, tz)
-        val now = System.currentTimeMillis()
-        val buckets = syncRange(dayStart, now)
-        return UsageAggregator.hourlyHistogram(buckets, day)
+        syncRange(dayStart, System.currentTimeMillis())
+        val sessions = db.usageSessionDao().forDay(day)
+        return UsageAggregator.hourlyHistogram(
+            sessions.map { UsageBucket(it.packageName, it.startTimeMs, it.endTimeMs) },
+            day,
+        )
     }
 
     /** Per-day totals computed from persisted daily_usage rows (no event re-query). */
@@ -283,30 +419,31 @@ class UsageRepositoryImpl(
         db.usageSessionDao().clear()
         db.dailyUsageDao().clear()
         db.appInfoDao().clear()
+        syncState.clear()          // v1.4.2: wipe the sync state too, so the next sync re-detects from scratch
+        lastIncrementalAtMs = 0L
     }
 
     suspend fun clearCache() = withContext(Dispatchers.IO) {
         db.usageSessionDao().clear()
         db.dailyUsageDao().clear()
-    }
-
-    private suspend fun filterBuckets(buckets: List<UsageBucket>, includeSystem: Boolean): List<UsageBucket> {
-        val sys = appSystemFlags()
-        return buckets.filter {
-            SystemPackageFilter.isUserFacing(it.packageName, sys[it.packageName] ?: false, includeSystem)
-        }
+        syncState.clear()          // v1.4.2: wipe the sync state too, so the next sync re-detects from scratch
+        lastIncrementalAtMs = 0L
     }
 
     /**
      * One-time per-process backfill of historical usage events, so 7/30-day
      * views work on a fresh install. Guarded by a mutex + flag: repeated
      * range requests never re-query the same history twice.
+     *
+     * v1.4.2: calls [backfillHistory] (explicit history path) — the old call
+     * to syncRange(…, now) would have been dispatched as a fresh sync and
+     * silently skipped the historical range.
      */
     private suspend fun backfillIfNeeded(rangeStartMs: Long) {
         backfillMutex.withLock {
             if (hasBackfilled) return
             hasBackfilled = true
-            syncRange(rangeStartMs, System.currentTimeMillis())
+            backfillHistory(rangeStartMs)
         }
     }
 
@@ -314,7 +451,10 @@ class UsageRepositoryImpl(
 
     companion object {
         private const val INSTALLED_SCAN_THROTTLE_MS = 5L * 60L * 1000L
-        private const val SYNC_DEDUPE_WINDOW_MS = 3_000L
+        /** Ranges ending within this window of "now" are treated as fresh syncs. */
+        private const val FRESH_WINDOW_MS = 60_000L
+        /** Overlap between consecutive incremental syncs (timestamp jitter). */
+        private const val SYNC_OVERLAP_MS = 2_000L
         private val backfillMutex = Mutex()
         @Volatile private var hasBackfilled = false
     }

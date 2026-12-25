@@ -8,8 +8,11 @@ import com.usagetracker.app.domain.model.DaySlice
 import java.util.concurrent.TimeUnit
 
 /**
- * Periodic background sync. Runs every ~6 hours, pulls the last 24h of usage
- * events from UsageStatsManager, runs SessionDetector, persists results.
+ * Periodic background sync. Scheduled every 15 minutes (see
+ * UsageTrackerApplication — v1.4.2, was 6 h). Each run syncs INCREMENTALLY:
+ * only events newer than the last processed one are pulled, and the previous
+ * open session is seeded back in, so totals survive the system event-buffer
+ * eviction that previously erased hours of morning usage.
  *
  * INFERRED — NOT VERIFIED.
  */
